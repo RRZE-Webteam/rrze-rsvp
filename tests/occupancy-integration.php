@@ -1,6 +1,6 @@
 <?php
 /**
- * Exercise the admin occupancy reader with real WP post/meta queries.
+ * Exercise the admin and public occupancy views with real WP post/meta queries.
  * Run with wp --skip-plugins --skip-themes eval-file tests/occupancy-integration.php.
  */
 use RRZE\RSVP\Functions;
@@ -80,6 +80,26 @@ try {
     if (array_values($matrix[$seat]) !== $expected || array_unique(array_values($matrix[$otherSeat])) !== ['available']) {
         throw new RuntimeException('All seven daily bookings must appear, with only the other seat free.');
     }
+
+    $document = new DOMDocument();
+    $document->loadHTML('<meta charset="utf-8">' . Functions::getOccupancyByRoomIdHTML($room, false));
+    $xpath = new DOMXPath($document);
+    if ($xpath->query('//table/thead/tr/th[@scope="col"]')->length !== count($rules) + 1
+        || $xpath->query('//table/tbody/tr/th[@scope="row"]')->length !== 2) {
+        throw new RuntimeException('The public table must identify the seat and time slot headers.');
+    }
+    foreach ([1 => __('Unavailable', 'rrze-rsvp'), 2 => __('Free', 'rrze-rsvp')] as $row => $label) {
+        $cells = $xpath->query("//table/tbody/tr[$row]/td");
+        if ($cells->length !== count($rules)) {
+            throw new RuntimeException('Each seat must have one status per time slot.');
+        }
+        foreach ($cells as $cell) {
+            if (trim($cell->textContent) !== $label) {
+                throw new RuntimeException('Public occupancy must provide the translated status without an icon font.');
+            }
+        }
+    }
+
     update_post_meta($room, 'rrze-rsvp-room-days-closed', $day);
     $closed = Functions::getOccupancyByRoomIdAdmin($room);
     if ($closed[$seat] !== $matrix[$seat] || array_unique(array_values($closed[$otherSeat])) !== ['unscheduled']) {

@@ -78,15 +78,13 @@ class Functions
     }
 
     /**
-     * getOccupancyByRoomIdNextHTML
-     * returns getOccupancyByRoomIdHTML() if there is an available seat for today; otherwise returns the next available timeslots 
-     * @param int $room_id (the room's post id)
-     * @return string
+     * Show today's occupancy or the next day with an available seat.
+     *
+     * @param int $room_id Room post ID.
+     * @return string Occupancy heading and table, or an availability notice.
      */
     public static function getOccupancyByRoomIdNextHTML(int $room_id): string
     {
-        $output = '';
-
         $duration = get_post_meta($room_id, 'rrze-rsvp-room-days-in-advance', true);
         $timestamp = current_time('timestamp');
         $today = date('Y-m-d', $timestamp);
@@ -96,64 +94,64 @@ class Functions
         $aRoomAvailability = self::getRoomAvailability($room_id, $start, $end, false);
 
         if (!$aRoomAvailability) {
-            return '<span class="rrze-rsvp-occupancy-title">' . sprintf(__('This room has no available seat within %u days.', 'rrze-rsvp'), $duration) . '</span>';
+            return '<p class="rrze-rsvp-occupancy-title">' . sprintf(esc_html__('This room has no available seat within %u days.', 'rrze-rsvp'), $duration) . '</p>';
         }
 
         if (isset($aRoomAvailability[$today])) {
-            // we have a seat for today
-            $output = '<span class="rrze-rsvp-occupancy-title">' . __('Room occupancy for today', 'rrze-rsvp') . '</span>';
-            $output .= self::getOccupancyByRoomIdHTML($room_id, true);
+            $title = __('Room occupancy for today', 'rrze-rsvp');
         } else {
-            // return the next available timeslots
             $nextAvailableDay = array_key_first($aRoomAvailability);
             $countSeats = count(array_values($aRoomAvailability[$nextAvailableDay])[0]);
-            $output = '<span class="rrze-rsvp-occupancy-title">' . __('This room has no available seat for today.', 'rrze-rsvp') . ' ' . _n('The next available seat is on', 'The next available seats are on', $countSeats, 'rrze-rsvp') . ' ' . self::dateFormat(strtotime($nextAvailableDay)) . '</span>';
-            $output .= self::getOccupancyByRoomIdHTML($room_id, true, strtotime($nextAvailableDay));
+            $timestamp = strtotime($nextAvailableDay);
+            $title = __('This room has no available seat for today.', 'rrze-rsvp') . ' '
+                . _n('The next available seat is on', 'The next available seats are on', $countSeats, 'rrze-rsvp')
+                . ' ' . self::dateFormat($timestamp);
         }
-        return $output;
+        return '<p class="rrze-rsvp-occupancy-title">' . esc_html($title) . '</p>'
+            . self::getOccupancyByRoomIdHTML($room_id, true, $timestamp);
     }
 
 
     /**
-     * getOccupancyByRoomIdHTML
-     * calls getOccupancyByRoomId and returns an HTML table with room's occupancy for given day (or today if no day is given)
-     * @param int $room_id (the room's post id)
-     * @param boolean $from_now (optional) : return timeslot-spans which end-time (H:i) is in the future 
-     * @param int $timestamp (optional, the timestampt to check occupancies at, default: current_time('timestamp') )
-     * @return string
+     * Render public seat availability with one column per time slot.
+     *
+     * @param int       $room_id   Room post ID.
+     * @param bool|null $from_now  Omit slots that have already ended at the given time.
+     * @param int       $timestamp WordPress local timestamp, or zero for now.
+     * @return string Scrollable occupancy table or an empty-state notice.
      */
     public static function getOccupancyByRoomIdHTML(int $room_id, ?bool $from_now = null, int $timestamp = 0): string
     {
-
-
-        $seats_slots = self::getOccupancyByRoomId($room_id, $from_now, $timestamp);
-
-        if ($seats_slots) {
-            $output = '<table class="rsvp-room-occupancy"><tr>';
-            $output .= '<th>' . __('Seat', 'rrze-rsvp') . '</th>';
-            foreach ($seats_slots['room_slots'] as $room_slot) {
-                $output .= '<th scope="col"><span class="rrze-rsvp-timeslot">' . str_replace('-', ' - ', $room_slot) . '</span></th>';
-            }
-            $output .= '</tr>';
-            $aRoomSlots = $seats_slots['room_slots'];
-            unset($seats_slots['room_slots']);
-
-            foreach ($seats_slots as $seat_id => $aSlots) {
-                $output .= '<tr>';
-                $output .= '<th scope="row">' . get_the_title($seat_id) . '</th>';
-                foreach ($aRoomSlots as $slot) {
-                    $class = ($aSlots[$slot] ? 'available' : 'not-available');
-                    $output .= '<td><span class="' . $class . '">' . ($aSlots[$slot] ? 'available' : 'not-available') . '</span></td>';
-                }
-                $output .= '</tr>';
-            }
-            $output .= '</table>';
-        } else {
-            $output = '<div class="alert">' . __('This room has no seats for today.', 'rrze-rsvp') . '</div>';
+        $seats = self::getOccupancyByRoomId($room_id, $from_now, $timestamp);
+        if (!$seats) {
+            return '<div class="alert">' . esc_html__('This room has no seats for today.', 'rrze-rsvp') . '</div>';
         }
 
+        $slots = $seats['room_slots'];
+        unset($seats['room_slots']);
+        $output = '<div class="rsvp-occupancy-container" role="group" tabindex="0" aria-label="'
+            . esc_attr__('Room occupancy', 'rrze-rsvp') . '">';
+        $output .= '<table class="rsvp-room-occupancy"><thead><tr>';
+        $output .= '<th scope="col">' . esc_html__('Seat', 'rrze-rsvp') . '</th>';
+        foreach ($slots as $slot) {
+            // Keep the separator with the start time when a narrow column wraps.
+            $output .= '<th scope="col"><span class="rrze-rsvp-timeslot">'
+                . esc_html(str_replace('-', "\u{00A0}- ", $slot)) . '</span></th>';
+        }
+        $output .= '</tr></thead><tbody>';
 
-        return $output;
+        $free = esc_html__('Free', 'rrze-rsvp');
+        $unavailable = esc_html__('Unavailable', 'rrze-rsvp');
+        foreach ($seats as $seatId => $availability) {
+            $output .= '<tr><th scope="row">' . esc_html(get_the_title($seatId)) . '</th>';
+            foreach ($slots as $slot) {
+                $output .= $availability[$slot]
+                    ? '<td><span class="available">' . $free . '</span></td>'
+                    : '<td><span class="not-available">' . $unavailable . '</span></td>';
+            }
+            $output .= '</tr>';
+        }
+        return $output . '</tbody></table></div>';
     }
 
     /**

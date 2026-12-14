@@ -1,6 +1,11 @@
 .rsvp-occupancy-container {
-    background: #fff;
-    padding: 10px;
+    overflow-x: auto;
+    margin-bottom: 1.5rem;
+
+    &:focus-visible {
+        outline: 2px solid #04316a;
+        outline-offset: -2px;
+    }
 }
 
 body.embedded {
@@ -21,47 +26,73 @@ body.embedded {
     padding: 10px 0px 10px 0px;
 }
 
+.rsvp-occupancy-container table.rsvp-room-occupancy {
+    width: 100%;
+    margin: 0;
+    border-spacing: 0;
+    border-collapse: separate;
+    color: #1d2327;
 
+    th, td {
+        padding: .75rem;
+        border: 0;
+        border-bottom: 1px solid #d8dee7;
+        text-align: center;
+        vertical-align: middle;
+        background: #fff;
+    }
 
-table.rsvp-room-occupancy {
-    border-collapse: collapse;
-    td, th {
-        border: 1px solid darkgrey;
+    // The theme allows breaks inside individual words on spans.
+    span {
+        word-break: normal;
+        overflow-wrap: normal;
+        hyphens: none;
     }
-    th {
-        padding: 5px;
-        max-width: 200px;
-        text-align: center;
-        background-color: #eaeef2;
+
+    thead th {
+        background: #edf2f7;
+        color: var(--FAU-Col-FAU-Blau-100, #04316a);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
     }
-    td {
-        padding: 0;
-        max-width: 90px;
-        text-align: center;
-        span {
-            padding: 7px;
-            display: block;
-            font-size: 0;
-            line-height: 0;
-        }
-        span.available {
-            background-color: #dff0d8;
-            color: #3c763d;
-            &:before {
-                font: normal normal normal 20px/1 FontAwesome;
-                content: '\f00c';
-                display: inline-block;
-            }
-        }
-        span.not-available {
-            background-color: #f2dede;
-            color: #a94442;
-            &:before {
-                font: normal normal normal 20px/1 FontAwesome;
-                content: '\f00d';
-                display: inline-block;
-            }
-        }
+
+    // Keep the seat name next to its status when scrolling through many slots.
+    th:first-child {
+        position: sticky;
+        inset-inline-start: 0;
+        text-align: start;
+        min-width: min(8rem, 30vw);
+        overflow-wrap: anywhere;
+        hyphens: auto;
+    }
+
+    tbody th {
+        font-weight: 600;
+    }
+
+    td span {
+        display: inline-block;
+        padding: .125rem .625rem;
+        border-radius: .25rem;
+        font-size: .9375rem;
+        font-weight: 600;
+        line-height: 1.5;
+    }
+
+    .available {
+        background: #e6f4ed;
+        color: #176549;
+    }
+
+    .not-available {
+        background: #fbecec;
+        color: #913332;
+    }
+
+    @media (max-width: 40rem) {
+        th, td { padding: .625rem .25rem; }
+        thead th { white-space: normal; }
+        td span { padding-inline: .375rem; }
     }
 }
 
