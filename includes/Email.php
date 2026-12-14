@@ -2,6 +2,8 @@
 
 namespace RRZE\RSVP;
 
+use RRZE\RSVP\Mail\EmailLayout;
+use RRZE\RSVP\Mail\RoomMessage;
 use function RRZE\RSVP\Config\defaultOptions;
 
 defined('ABSPATH') || exit;
@@ -45,12 +47,17 @@ class Email
      * @param string $mailContext Which Mail should be sent: 'customerConfirmationRequired', 'customerConfirmed', 'adminConfirmationRequired', 'adminConfirmed', 'newBooking', 'bookingCancelled', 'bookingCheckedIn' or 'bookingCheckedOut'
      * @param string $recipient Who will get the email: 'admin' or 'customer'
      * @param integer $bookingId Booking Id
-     * @param string $status [optional] Booking status: 'booked', 'customer-confirmed', 'confirmed', 'cancelled', 'checked-in' or 'checked-out'
+     * @param string $status Newly persisted booking status. Omit for a notification without a status change.
      * @param string $cancelReason [optional] Reason for cancelling in customer mails: 'notconfirmed' or 'notcheckedin'
+     * @param bool $sendPrimary Whether to notify the regular recipient in addition to any configured calendar copy.
      * @return void
      */
-    public function doEmail(string $mailContext = '', string $recipient = 'admin', int $bookingId = 0, string $status = '', string $cancelReason = '')
+    public function doEmail(string $mailContext = '', string $recipient = 'admin', int $bookingId = 0, string $status = '', string $cancelReason = '', bool $sendPrimary = true)
     {
+        // Course notifications are emitted by the course service after commit.
+        if (Functions::isCourseBooking($bookingId)) {
+            return;
+        }
         $booking = Functions::getBooking($bookingId);
         if (empty($booking) || $mailContext == '') {
             return;
@@ -61,12 +68,23 @@ class Email
         $to = $recipient == 'admin' ? $this->options->email_notification_email : $booking['guest_email'];
         $bookingMode = isset($roomMeta['rrze-rsvp-room-bookingmode']) ? $roomMeta['rrze-rsvp-room-bookingmode'][0] : '';
         $autoConfirmation = isset($roomMeta['rrze-rsvp-room-auto-confirmation']) ? Functions::getBoolValueFromAtt($roomMeta['rrze-rsvp-room-auto-confirmation'][0]) : false;
+        // Decide before the templates derive their own display status. Only the transition's
+        // first notification owns the calendar copy, never a follow-up such as newBooking.
+        $confirmation = $status === 'confirmed' && $recipient === 'customer'
+            && ($mailContext === 'adminConfirmed' || ($mailContext === 'customerConfirmed' && $autoConfirmation));
+        $cancellation = $status === 'cancelled' && $mailContext === 'bookingCancelled';
+        $sendCopy = ($confirmation || $cancellation) && $booking['status'] === $status
+            && is_email($sendToEmail) && in_array($bookingMode, ['reservation', 'consultation', 'no-check'], true);
+        if (!$sendPrimary && !$sendCopy) {
+            return;
+        }
         $adminConfirmationRequired = $autoConfirmation ? false : true; // Verwirrende Post-Meta-Bezeichnung vereinfacht
         $showConfirmationButton = false;
         $showCheckinButton = false;
         $showCheckoutButton = false;
         $showCancelButton = false;
         $showNotes = false;
+        $cancelReason_en = false;
         if ($cancelReason == '') {
             $cancelReason = false;
             $cancelReason_en = false;
@@ -192,10 +210,10 @@ class Email
             $showCheckoutButton = false;
         }
 
-        $subject = $this->placeholderParser($subject, $booking);
-        $subject_en = $this->placeholderParser($subject_en, $booking);
-        $text = $this->placeholderParser($text, $booking);
-        $text_en = $this->placeholderParser($text_en, $booking);
+        $subject = EmailLayout::plainText($this->placeholderParser($subject, $booking, true));
+        $subject_en = EmailLayout::plainText($this->placeholderParser($subject_en, $booking, true));
+        $htmlText = wp_kses_post($this->placeholderParser($text, $booking, true));
+        $htmlText_en = wp_kses_post($this->placeholderParser($text_en, $booking, true));
 
         $data = [];
 
@@ -214,25 +232,41 @@ class Email
         $data['checked_in'] = ($status == 'checked-in');
 
         // Website data
-        $data['header_image'] = has_header_image() ? get_header_image() : false;
         $data['site_url'] = site_url();
         $data['site_name'] = get_bloginfo('name') ? get_bloginfo('name') : parse_url(site_url(), PHP_URL_HOST);
 
         // Booking data
         $data['subject'] = $subject;
         $data['subject_en'] = $subject_en;
-        $data['text'] = $this->placeholderParser($text, $booking);
-        $data['text_en'] = $this->placeholderParser($text_en, $booking);
-        $data['reason'] = $cancelReason;
-        $data['reason_en'] = $cancelReason_en;
+        $data['text_html'] = $htmlText;
+        $data['text_en_html'] = $htmlText_en;
+        $data['text'] = EmailLayout::plainText($htmlText);
+        $data['text_en'] = EmailLayout::plainText($htmlText_en);
+        $data['reason'] = EmailLayout::plainText((string) $cancelReason);
+        $data['reason_en'] = EmailLayout::plainText((string) $cancelReason_en);
+        $data['mail_status'] = match ($mailContext) {
+            'bookingCancelled' => 'cancelled',
+            'bookingCheckedIn' => 'checked-in',
+            'bookingCheckedOut' => 'checked-out',
+            'customerConfirmationRequired' => 'booked',
+            'adminConfirmationRequired' => 'customer-confirmed',
+            'customerConfirmed' => $adminConfirmationRequired ? 'customer-confirmed' : 'confirmed',
+            'adminConfirmed' => 'confirmed',
+            default => $status ?: ($booking['status'] ?? ''),
+        };
         $data['date'] = $booking['date'];
         $data['date_en'] = $booking['date_en'];
         $data['time'] = $booking['time'];
         $data['time_en'] = $booking['time_en'];
         $data['room_name'] = $booking['room_name'];
+        $data['location'] = trim(($booking['room_street'] ?? '') . "\n"
+            . trim(($booking['room_zip'] ?? '') . ' ' . ($booking['room_city'] ?? '')));
         $data['seat_name'] = ($bookingMode != 'consultation') ? $booking['seat_name'] : '';
         $data['customer']['name'] = sprintf('%s: %s %s', __('Name', 'rrze-rsvp'), $booking['guest_firstname'], $booking['guest_lastname']);
         $data['customer']['email'] = sprintf('%s: %s', __('Email', 'rrze-rsvp'), $booking['guest_email']);
+        $data['customer_name'] = trim($booking['guest_firstname'] . ' ' . $booking['guest_lastname']);
+        $data['customer_email'] = $booking['guest_email'];
+        $data['notes'] = $booking['notes'];
 
         // Show Booking Notes
         if (
@@ -247,7 +281,8 @@ class Email
                 $notesLabel = $defaults['room-notes-label'];
             }
             $data['show_notes'] = true;
-            $data['customer']['notes'] = sprintf('%s:<br />%s', $notesLabel, $booking['notes']);
+            $data['notes_label'] = $notesLabel;
+            $data['customer']['notes'] = $notesLabel . ":\n" . $booking['notes'];
         } else {
             $data['show_notes'] = false;
         }
@@ -355,36 +390,39 @@ class Email
             $data['show_check_btns'] = false;
         }
 
-        // ICS attachment
-        $attachment = '';
-        if ($status == 'confirmed' || $mailContext == 'newBooking' || $status == 'cancelled' || $mailContext == 'bookingCancelled') {
-            $icsFilename = sprintf('%s-%s.ics', sanitize_title($booking['room_name']), date('YmdHi', $booking['start']));
-            $icsContent = ICS::generate($booking, $icsFilename);
-            $attachment = $this->tempFile($icsFilename, $icsContent);
+        if ($sendPrimary) {
+            $attachment = '';
+            if ($status == 'confirmed' || $mailContext == 'newBooking' || $status == 'cancelled' || $mailContext == 'bookingCancelled') {
+                $icsFilename = sprintf('%s-%s.ics', sanitize_title($booking['room_name']), date('YmdHi', $booking['start']));
+                $icsContent = ICS::generate($booking, $icsFilename);
+                $attachment = $this->tempFile($icsFilename, $icsContent);
+            }
+
+            $message = RoomMessage::render($data);
+            $altMessage = $this->renderPlainMessage($data);
+            $this->send($to, $subject, $message, $altMessage, $attachment);
         }
 
-        $message = $this->template->getContent('email/email', $data);
-        $altMessage = $this->template->getContent('email/email.txt', $data);
-
-        $this->send($to, $subject, $message, $altMessage, $attachment);
-
         // Send ICS to separate address if requested
-        if (is_email($sendToEmail) && (in_array($status, ['confirmed', 'cancelled', ''])) && in_array($bookingMode, ['reservation', 'consultation', 'no-check'])) {
-            if ($status == 'confirmed'){
+        if ($sendCopy) {
+            if ($confirmation) {
                 $subject = __('New confirmed booking', 'rrze-rsvp');
                 $subject_en = 'New confirmed booking';
                 $text = __('There is a new confirmed booking for your room. Calendar file (.ics) attached.', 'rrze-rsvp');
-                $text_en = 'There is a new confirmed booking for your room. Calendar file (.ics) attached.';    
-            }elseif ($status == 'cancelled'){
+                $text_en = 'There is a new confirmed booking for your room. Calendar file (.ics) attached.';
+            } else {
                 $subject = __('Booking has been cancelled', 'rrze-rsvp');
                 $subject_en = 'Booking has been cancelled';
-                $text = __('A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.', 'rrze-rsvp');
-                $text_en = 'A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.';    
-            }else{
-                $subject = __('Booking has been cancelled', 'rrze-rsvp');
-                $subject_en = 'Booking has been cancelled';
-                $text = __('A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.', 'rrze-rsvp');
-                $text_en = 'A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.';    
+                if ($recipient === 'admin') {
+                    $text = __('A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.', 'rrze-rsvp');
+                    $text_en = 'A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.';
+                } elseif ($cancelReason !== false) {
+                    $text = $subject;
+                    $text_en = $subject_en;
+                } else {
+                    $text = __('A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.', 'rrze-rsvp');
+                    $text_en = 'A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.';
+                }
             }
             $customerName = sprintf('%s: %s %s', __('Name', 'rrze-rsvp'), $booking['guest_firstname'], $booking['guest_lastname']);
             $customerEmail = sprintf('%s: %s', __('Email', 'rrze-rsvp'), $booking['guest_email']);
@@ -393,11 +431,16 @@ class Email
             $data['subject_en'] = $subject_en;
             $data['text'] = $text;
             $data['text_en'] = $text_en;
+            $data['text_html'] = esc_html($text);
+            $data['text_en_html'] = esc_html($text_en);
+            $data['mail_status'] = $status;
             $data['customer']['name'] = $customerName;
             $data['customer']['email'] = $customerEmail;
             $data['show_check_btns'] = false;
             $data['show_cancel_btn'] = false;
             $data['show_confirm_button'] = false;
+            $data['show_checkin_btn'] = false;
+            $data['show_checkout_btn'] = false;
             if (
                 isset($roomMeta['rrze-rsvp-room-notes-check'])
                 && $roomMeta['rrze-rsvp-room-notes-check'][0] == 'on'
@@ -410,13 +453,14 @@ class Email
                     $notesLabel = $defaults['room-notes-label'];
                 }
                 $data['show_notes'] = true;
-                $data['customer']['notes'] = sprintf('%s:<br />%s', $notesLabel, $booking['notes']);
+                $data['notes_label'] = $notesLabel;
+                $data['customer']['notes'] = $notesLabel . ":\n" . $booking['notes'];
             } else {
                 $data['show_notes'] = false;
             }
 
-            $message = $this->template->getContent('email/email', $data);
-            $altMessage = $this->template->getContent('email/email.txt', $data);
+            $message = RoomMessage::render($data);
+            $altMessage = $this->renderPlainMessage($data);
 
             $icsFilename = sprintf('%s-%s-copy.ics', sanitize_title($booking['room_name']), date('YmdHi', $booking['start']));
             $icsContent = ICS::generate($booking, $icsFilename, 'send-to-email');
@@ -427,6 +471,16 @@ class Email
     }
 
     /**
+     * Preserve the existing plain-text template and restore literal braces protected by Parser.
+     * @param array $data Prepared room-mail values, with rich text already converted to plain text.
+     * @return string Readable alternative without parser escape characters.
+     */
+    protected function renderPlainMessage(array $data): string
+    {
+        return str_replace("{\f{", '{{', $this->template->getContent('email/email.txt', $data));
+    }
+
+    /**
      * send
      * Send an email.
      * @param string $to
@@ -434,9 +488,9 @@ class Email
      * @param string $message
      * @param string $altMessage
      * @param string $attachment
-     * @return void
+     * @return bool Whether WordPress accepted the message for delivery.
      */
-    public function send(string $to, string $subject, string $message, string $altMessage = '', string $attachment = '')
+    public function send(string $to, string $subject, string $message, string $altMessage = '', string $attachment = ''): bool
     {
         $body = $message;
         $altBody = $altMessage;
@@ -446,17 +500,27 @@ class Email
             'Content-Transfer-Encoding: 8bit'
         ];
 
-        add_action('phpmailer_init', function ($phpmailer) use ($altBody) {
+        /**
+         * Set the plain-text alternative for this message only.
+         *
+         * @param object $phpmailer WordPress mailer instance.
+         * @return void
+         */
+        $setAltBody = static function ($phpmailer) use ($altBody): void {
             $phpmailer->AltBody = $altBody;
-        });
+        };
+        add_action('phpmailer_init', $setAltBody);
 
         add_filter('wp_mail_from', [$this, 'filterEmail']);
         add_filter('wp_mail_from_name', [$this, 'filterName']);
 
-        wp_mail($to, $subject, $body, $headers, $attachment);
-
-        remove_filter('wp_mail_from_name', [$this, 'filterName']);
-        remove_filter('wp_mail_from', [$this, 'filterEmail']);
+        try {
+            return (bool) wp_mail($to, $subject, $body, $headers, $attachment);
+        } finally {
+            remove_action('phpmailer_init', $setAltBody);
+            remove_filter('wp_mail_from_name', [$this, 'filterName']);
+            remove_filter('wp_mail_from', [$this, 'filterEmail']);
+        }
     }
 
     /**
@@ -464,9 +528,10 @@ class Email
      * YA Email Template Parser.
      * @param string $text
      * @param array $booking Booking data
+     * @param bool $html Escape dynamic values while preserving configured template formatting.
      * @return string
      */
-    protected function placeholderParser(string $text, array $booking): string
+    protected function placeholderParser(string $text, array $booking, bool $html = false): string
     {
         $data = [
             'date' => $booking['date'],
@@ -480,11 +545,16 @@ class Email
             'notes' => $booking['notes'],
         ];
 
-        foreach ($data as $key => $field) {
-            $text = str_replace('{{' . $key . '}}', $field, $text);
-        }
-        $text = preg_replace('%\{\{.+\}\}%', '', $text);
-        return $text;
+        // One pass prevents placeholder-like participant text from being interpreted again.
+        return preg_replace_callback('/\{\{([^{}]+)\}\}/',
+            /**
+             * @param array $match Template placeholder.
+             * @return string Context-escaped substitution.
+             */
+            static function (array $match) use ($data, $html): string {
+                $value = (string) ($data[$match[1]] ?? '');
+                return $html ? esc_html($value) : $value;
+            }, $text);
     }
 
     /**

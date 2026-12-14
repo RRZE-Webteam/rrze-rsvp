@@ -37,11 +37,12 @@ class Metaboxes
         }
     }
 
-    /*
+    /**
      * Set Timeslot weekday, start time and end time to disabled if protected bookings exist for this timeslot.
      * Valid from/to can still be modified.
-     * @param  object $field_args Current field args
-     * @param  object $field      Current field object
+     * @param array $args Current field arguments.
+     * @param object $field Current CMB2 field.
+     * @return void Disable protected schedule fields.
      */
     public function cbTimeslotAttributes($args, $field)
     {
@@ -51,7 +52,7 @@ class Metaboxes
         $timeslot = is_array($timeslots) && isset($timeslots[$fieldKey]) ? $timeslots[$fieldKey] : [];
 
         foreach ($bookings as $booking) {
-            if (Functions::timeslotCoversBooking($timeslot, $booking['start'], $booking['end'])) {
+            if (Functions::timeslotCoversBooking($timeslot, $booking['start'], $booking['end'], !empty($booking['flexible']))) {
                 $field->args['attributes']['disabled'] = 'disabled';
                 break;
             }
@@ -69,8 +70,17 @@ class Metaboxes
         }
     }
 
+    /**
+     * Register legacy seat-booking fields, leaving course bookings to their UI.
+     *
+     * @return void
+     */
     public function booking()
     {
+        $postId = absint($_GET['post'] ?? $_POST['post_ID'] ?? 0);
+        if ($postId && Functions::isCourseBooking($postId)) {
+            return;
+        }
         $cmb = new_cmb2_box(array(
             'id' => 'rrze-rsvp-booking-details',
             'title' => __('Details', 'rrze-rsvp'),
@@ -215,6 +225,11 @@ class Metaboxes
         ));
     }
 
+    /**
+     * Register room settings and the legacy-compatible repeatable schedule fields.
+     *
+     * @return void
+     */
     public function room()
     {
         $cmb_timeslots = new_cmb2_box(array(
@@ -228,14 +243,31 @@ class Metaboxes
             // 'closed'     => true, // Keep the metabox closed by default
         ));
 
+        $cmb_timeslots->add_field([
+            'name' => __('Flexible booking duration', 'rrze-rsvp'),
+            'desc' => __('Use each time slot as an opening window in which guests choose their booking duration.', 'rrze-rsvp'),
+            'id' => RoomSlots::ENABLED, 'type' => 'checkbox', 'classes' => ['hide-check-only'],
+        ]);
+        foreach ([
+            RoomSlots::MIN => __('Minimum duration (minutes)', 'rrze-rsvp'),
+            RoomSlots::MAX => __('Maximum duration (minutes)', 'rrze-rsvp'),
+            RoomSlots::STEP => __('Interval (minutes)', 'rrze-rsvp'),
+        ] as $id => $name) {
+            $cmb_timeslots->add_field([
+                'name' => $name, 'id' => $id, 'type' => 'text_small',
+                'classes' => ['rsvp-duration-setting'],
+                'attributes' => ['type' => 'number', 'min' => 1, 'step' => 1],
+            ]);
+        }
+
         $group_field_id = $cmb_timeslots->add_field(array(
             'id' => 'rrze-rsvp-room-timeslots',
             'type' => 'group',
-            'description' => __('Define bookable time slots.', 'rrze-rsvp'),
+            'description' => __('Add a time slot for each specific date or weekly schedule. Each booking must fit within one time slot.', 'rrze-rsvp'),
             'options' => array(
                 'group_title' => __('Time slot {#}', 'rrze-rsvp'), // since version 1.1.4, {#} gets replaced by row number
-                'add_button' => __('Add Another Entry', 'cmb2'),
-                'remove_button' => __('Remove Entry', 'cmb2'),
+                'add_button' => __('Add time slot', 'rrze-rsvp'),
+                'remove_button' => __('Remove time slot', 'rrze-rsvp'),
                 'sortable' => false,
                 // 'closed'         => true, // true to have the groups closed by default
                 // 'remove_confirm' => esc_html__( 'Are you sure you want to remove?', 'cmb2' ), // Performs confirmation before removing group.
@@ -303,6 +335,13 @@ class Metaboxes
             // 'closed'     => true, // Keep the metabox closed by default
         ));
 
+        $this->addRoomDetailsSection(
+            $cmb_general,
+            'booking',
+            __('Booking and access', 'rrze-rsvp'),
+            __('Choose the booking mode, advance booking period and login requirements.', 'rrze-rsvp')
+        );
+
         $cmb_general->add_field(array(
             'name' => __('Booking mode', 'rrze-rsvp'),
             // 'desc'             => __('', 'rrze-rsvp'),
@@ -325,6 +364,19 @@ class Metaboxes
         ));
 
         $cmb_general->add_field(array(
+            'name' => __('Available days in advance', 'rrze-rsvp'),
+            'desc' => __('Number of days for which bookings are available in advance.', 'rrze-rsvp'),
+            'id' => 'rrze-rsvp-room-days-in-advance',
+            'type' => 'text',
+            'attributes' => array(
+                'type' => 'number',
+                'min' => '0',
+            ),
+            'default' => 7,
+            'classes' => ['hide-check-only'],
+        ));
+
+        $cmb_general->add_field(array(
             'name' => __('SSO is required', 'rrze-rsvp'),
             'desc' => __('If SSO is enabled, the customer must log in via SSO in order to use the booking system.', 'rrze-rsvp'),
             'id' => 'rrze-rsvp-room-sso-required',
@@ -342,18 +394,12 @@ class Metaboxes
             ));
         }
 
-        $cmb_general->add_field(array(
-            'name' => __('Available days in advance', 'rrze-rsvp'),
-            'desc' => __('Number of days for which bookings are available in advance.', 'rrze-rsvp'),
-            'id' => 'rrze-rsvp-room-days-in-advance',
-            'type' => 'text',
-            'attributes' => array(
-                'type' => 'number',
-                'min' => '0',
-            ),
-            'default' => 7,
-            'classes' => ['hide-check-only'],
-        ));
+        $this->addRoomDetailsSection(
+            $cmb_general,
+            'confirmation',
+            __('Confirmation and emails', 'rrze-rsvp'),
+            __('Decide who confirms a booking and who receives a calendar copy.', 'rrze-rsvp')
+        );
 
         $cmb_general->add_field(array(
             'name' => __('Automatic confirmation', 'rrze-rsvp'),
@@ -374,47 +420,20 @@ class Metaboxes
         ));
 
         $cmb_general->add_field(array(
-            'name' => __('Checkout notification', 'rrze-rsvp'),
-            'desc' => __('Send an email to the booking manager when customer has checked out.', 'rrze-rsvp'),
-            'id' => 'rrze-rsvp-room-checkout-notification',
-            'type' => 'checkbox',
-            'default' => '',
-            'classes' => ['hide-no-check', 'hide-consultation'],
-        ));
-
-        // https://github.com/RRZE-Webteam/rrze-rsvp/issues/311
-        $aArgs = [
-            'name' => __('Additional ICS email', 'rrze-rsvp'),
-            'desc' => __('A copy of the confirmed booking will be sent to the specified email address with a calendar file (.ics) as an attachment.', 'rrze-rsvp'),
+            'name' => __('Email address for calendar copies (optional)', 'rrze-rsvp'),
+            'desc' => __('This address receives booking confirmations and cancellations with a calendar file (.ics). Leave empty if no additional copy is needed.', 'rrze-rsvp'),
             'id' => 'rrze-rsvp-room-send-to-email',
-        ];
-
-        if (is_plugin_active('fau-person/fau-person.php')) {
-
-            $aContactSelect = Functions::getAdditionalEmail();
-
-            if (!empty($aContactSelect)) {
-                $aArgs['type'] = 'select';
-                $aArgs['options'] = $aContactSelect;
-                $aArgs['default'] = '0';
-            } else {
-                $aArgs['type'] = 'text_email';
-                $aArgs['default'] = '';
-            }
-        } else {
-            $aArgs['type'] = 'text_email';
-            $aArgs['default'] = '';
-        }
-        $cmb_general->add_field($aArgs);
-
-        $cmb_general->add_field(array(
-            'name' => __('Allow Instant Check-In', 'rrze-rsvp'),
-            'desc' => __('Seats can be booked and checked-in in one step. This only works if automatic confirmation activated!', 'rrze-rsvp'),
-            'id' => 'rrze-rsvp-room-instant-check-in',
-            'type' => 'checkbox',
+            'type' => 'text_email',
             'default' => '',
-            'classes' => ['hide-no-check', 'hide-consultation', 'hide-check-only'],
         ));
+
+        $this->addRoomDetailsSection(
+            $cmb_general,
+            'checkin',
+            __('Check-in and check-out', 'rrze-rsvp'),
+            __('Manage attendance on site and notifications when someone checks out.', 'rrze-rsvp'),
+            ['hide-no-check', 'hide-consultation']
+        );
 
         $cmb_general->add_field(array(
             'name' => __('Check-in is required', 'rrze-rsvp'),
@@ -441,6 +460,31 @@ class Metaboxes
         ));
 
         $cmb_general->add_field(array(
+            'name' => __('Allow Instant Check-In', 'rrze-rsvp'),
+            'desc' => __('Seats can be booked and checked-in in one step. This only works if automatic confirmation activated!', 'rrze-rsvp'),
+            'id' => 'rrze-rsvp-room-instant-check-in',
+            'type' => 'checkbox',
+            'default' => '',
+            'classes' => ['hide-no-check', 'hide-consultation', 'hide-check-only'],
+        ));
+
+        $cmb_general->add_field(array(
+            'name' => __('Checkout notification', 'rrze-rsvp'),
+            'desc' => __('Send an email to the booking manager when customer has checked out.', 'rrze-rsvp'),
+            'id' => 'rrze-rsvp-room-checkout-notification',
+            'type' => 'checkbox',
+            'default' => '',
+            'classes' => ['hide-no-check', 'hide-consultation'],
+        ));
+
+        $this->addRoomDetailsSection(
+            $cmb_general,
+            'form',
+            __('Booking form', 'rrze-rsvp'),
+            __('Configure the additional information participants can provide when booking.', 'rrze-rsvp')
+        );
+
+        $cmb_general->add_field(array(
             'name' => __('Show notes/comment input in booking form', 'rrze-rsvp'),
             'desc' => __('If not checked, the comment text input will still be visible in the backend for booking admins for internal notes.', 'rrze-rsvp'),
             'id' => 'rrze-rsvp-room-notes-check',
@@ -455,6 +499,13 @@ class Metaboxes
             'id' => 'rrze-rsvp-room-notes-label',
             'default' => __('Additional information', 'rrze-rsvp'),
         ));
+
+        $this->addRoomDetailsSection(
+            $cmb_general,
+            'location',
+            __('Location and floor plan', 'rrze-rsvp'),
+            __('Provide the address and a floor plan to help participants find the room.', 'rrze-rsvp')
+        );
 
         $cmb_general->add_field(array(
             'name' => __('Street', 'rrze-rsvp'),
@@ -504,7 +555,7 @@ class Metaboxes
             'title' => __('Public Displays', 'rrze-rsvp'),
             'object_types' => array('room'), // Post type
             'context' => 'side',
-            'priority' => 'high',
+            'priority' => 'low', // Follow the room image registered earlier by WordPress.
             'show_names' => false, // Show field names on the left
             // 'cmb_styles' => false, // false to disable the CMB stylesheet
             'closed' => true, // Keep the metabox closed by default
@@ -516,6 +567,37 @@ class Metaboxes
             'type' => 'textarea',
             'desc' => __("This textarea contains the 'Additional Information' to show on top of occupancy grids shown on public displays only.", 'rrze-rsvp'),
         ));
+    }
+
+    /**
+     * Insert a translated section heading without adding any persisted room data.
+     *
+     * Visibility classes use the same booking-mode rules as the following fields.
+     * The heading remains available when JavaScript is disabled.
+     *
+     * @param \CMB2 $box Existing room details metabox.
+     * @param string $section Unique section identifier within the metabox.
+     * @param string $title Translated section title.
+     * @param string $description Translated explanation of the grouped settings.
+     * @param array $classes Additional booking-mode visibility classes.
+     * @return void
+     */
+    protected function addRoomDetailsSection(
+        \CMB2 $box,
+        string $section,
+        string $title,
+        string $description,
+        array $classes = []
+    ): void {
+        $box->add_field([
+            'id' => 'rrze-rsvp-room-section-' . $section,
+            'name' => $title,
+            'desc' => $description,
+            'type' => 'title',
+            'save_field' => false,
+            'attributes' => ['tag' => 'h3'],
+            'classes' => array_merge(['rsvp-details-heading'], $classes),
+        ]);
     }
 
     public function seat()
@@ -588,7 +670,7 @@ class Metaboxes
 
     /**
      * Output a message if the current page has the id of "2" (the about page)
-     * @param  object $field_args Current field args
+     * @param array $args Current field arguments.
      * @param  object $field      Current field object
      */
     public function cbDisplayTimeslot($field_args, $field)

@@ -24,6 +24,11 @@ class Users
         ];
     }
 
+    /**
+     * Grant room, seat and booking capabilities with each role's configured exceptions.
+     *
+     * @return void
+     */
     public static function addRoleCaps()
     {
         foreach (self::getRolesArgs() as $role => $args) {
@@ -72,6 +77,11 @@ class Users
         }
     }
 
+    /**
+     * Create a missing booking agent role without access to customer phone numbers.
+     *
+     * @return void
+     */
     public static function createBookingRole()
     {
         $roleObj = get_role(static::BOOKING_ROLE);

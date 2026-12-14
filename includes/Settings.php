@@ -76,6 +76,9 @@ class Settings
 
     protected $optionsPage;
 
+    /** @var Access\Admin|null Request-local room permission editor and submission result. */
+    protected ?Access\Admin $roomAccessAdmin = null;
+
     /**
      * Variablen Werte zuweisen.
      * @param string $pluginFile [description]
@@ -100,6 +103,8 @@ class Settings
      */
     public function onLoaded()
     {
+        $this->roomAccessAdmin = new Access\Admin();
+        $this->roomAccessAdmin->onLoaded();
         add_action('admin_init', [$this, 'adminInit']);
         add_action('admin_menu', [$this, 'adminMenu']);
         add_action('admin_enqueue_scripts', [$this, 'adminEnqueueScripts']);
@@ -111,11 +116,20 @@ class Settings
     }
 
     /**
-     * Einstellungsbereiche einstellen.
+     * Build the settings tabs, including room permissions only when enabled.
+     *
+     * @return void
      */
     protected function setSections()
     {
         $this->settingsSections = getSections();
+        if (Access\RoomAccess::isEnabled()) {
+            array_splice($this->settingsSections, 1, 0, [[
+                'id' => 'room_access',
+                'title' => __('Booking permissions', 'rrze-rsvp'),
+                'custom' => true,
+            ]]);
+        }
     }
 
     /**
@@ -230,16 +244,22 @@ class Settings
     }
 
     /**
-     * Sanitize-Callback für die Optionen.
-     * @return mixed
+     * Sanitize known settings without accepting arbitrary or sensitive option keys.
+     *
+     * @param mixed $options Submitted settings array.
+     * @return array Existing settings merged with validated known fields.
      */
     public function sanitizeOptions($options)
     {
-        if (!$options) {
-            return $options;
+        if (!is_array($options)) {
+            return $this->options;
         }
 
+        $knownOptions = $this->defaultOptions();
         foreach ($options as $key => $value) {
+            if (!array_key_exists($key, $knownOptions)) {
+                continue;
+            }
             $this->options[$key] = $value;
             $sanitizeCallback = $this->getSanitizeCallback($key);
             if ($sanitizeCallback) {
@@ -275,38 +295,45 @@ class Settings
     }
 
     /**
-     * Einstellungsbereiche als Registerkarte anzeigen.
-     * Zeigt alle Beschriftungen der Einstellungsbereiche als Registerkarte an.
+     * Render link-based settings navigation with an accessible current-page marker.
+     *
+     * @return void
      */
     public function showTabs()
     {
-        $html = '<h1>' . $this->settingsMenu['title'] . '</h1>' . PHP_EOL;
-
         if (count($this->settingsSections) < 2) {
             return;
         }
-
-        $html .= '<h2 class="nav-tab-wrapper wp-clearfix">';
+        $icons = ['general' => 'admin-settings', 'room_access' => 'lock', 'email' => 'email',
+            'pdf' => 'media-document', 'ldap' => 'networking', 'reset' => 'backup'];
+        $shortLabels = ['general' => __('General', 'rrze-rsvp'), 'room_access' => __('Permissions', 'rrze-rsvp'),
+            'email' => __('Email', 'rrze-rsvp'), 'pdf' => __('QR codes', 'rrze-rsvp'),
+            'ldap' => 'LDAP', 'reset' => __('Reset', 'rrze-rsvp')];
+        $html = '<nav class="rrze-rsvp-settings-nav" aria-label="' . esc_attr(__('RSVP settings', 'rrze-rsvp')) . '">';
 
         foreach ($this->settingsSections as $section) {
-            $class = $this->settingsPrefix . $section['id'] == $this->currentTab ? 'nav-tab-active' : $this->defaultTab;
+            $active = $this->settingsPrefix . $section['id'] === $this->currentTab;
             $html .= sprintf(
-                '<a href="?page=%4$s&current-tab=%1$s" class="nav-tab %3$s" id="%1$s-tab">%2$s</a>',
+                '<a href="?page=%4$s&amp;current-tab=%1$s" class="rrze-rsvp-settings-nav-link%3$s" id="%1$s-tab"%5$s><span class="dashicons dashicons-%6$s" aria-hidden="true"></span><span class="rrze-rsvp-nav-label">%2$s</span><span class="rrze-rsvp-nav-short">%7$s</span></a>',
                 esc_attr($this->settingsPrefix . $section['id']),
-                $section['title'],
-                esc_attr($class),
-                $this->settingsMenu['menu_slug']
+                esc_html($section['title']),
+                $active ? ' is-active' : '',
+                esc_attr($this->settingsMenu['menu_slug']),
+                $active ? ' aria-current="page"' : '',
+                esc_attr($icons[$section['id']] ?? 'admin-generic'),
+                esc_html($shortLabels[$section['id']] ?? $section['title'])
             );
         }
 
-        $html .= '</h2>' . PHP_EOL;
+        $html .= '</nav>' . PHP_EOL;
 
         echo $html;
     }
 
     /**
-     * Anzeigen der Einstellungsbereiche.
-     * Zeigt für jeden Einstellungsbereich das entsprechende Formular an.
+     * Render the active form, keeping room email lists outside the options API.
+     *
+     * @return void
      */
     public function showSections()
     {
@@ -314,20 +341,27 @@ class Settings
             if ($this->settingsPrefix . $section['id'] != $this->currentTab) {
                 continue;
             }
+            if ($section['id'] === 'room_access') {
+                $this->roomAccessAdmin ??= new Access\Admin();
+                $this->roomAccessAdmin->render();
+                continue;
+            }
             switch ($this->currentTab) {
                 case 'rrze-rsvp-reset':
-                    $btn_label = __('Reset', 'rrze-rsvp');
+                    $btn_label = __('Reset all RSVP settings', 'rrze-rsvp');
+                    $btn_type = 'secondary rrze-rsvp-reset-button';
                     break;
                 default:
                     $btn_label = '';
+                    $btn_type = 'primary';
             }
 
 ?>
-            <div id="<?php echo $this->settingsPrefix . $section['id']; ?>">
+            <div id="<?php echo esc_attr($this->settingsPrefix . $section['id']); ?>" class="rrze-rsvp-settings-section">
                 <form method="post" action="options.php">
                     <?php settings_fields($this->settingsPrefix . $section['id']); ?>
                     <?php do_settings_sections($this->settingsPrefix . $section['id']); ?>
-                    <?php submit_button($btn_label); ?>
+                    <div class="rrze-rsvp-settings-actions"><?php submit_button($btn_label, $btn_type); ?></div>
                 </form>
             </div>
 <?php
@@ -335,27 +369,42 @@ class Settings
     }
 
     /**
-     * Optionen Seitenausgabe
+     * Render the settings screen with a plugin-specific styling scope.
+     *
+     * @return void
      */
     public function pageOutput()
     {
-        echo '<div class="wrap">', PHP_EOL;
+        echo '<div class="wrap rrze-rsvp-settings">', PHP_EOL;
+        echo '<header class="rrze-rsvp-settings-header"><span class="rrze-rsvp-settings-mark dashicons dashicons-calendar-alt" aria-hidden="true"></span><div>';
+        echo '<h1>' . esc_html($this->settingsMenu['title']) . '</h1>';
+        echo '<p>' . esc_html__('Manage bookings, access and notifications for your website.', 'rrze-rsvp') . '</p></div></header>';
+        echo '<div class="rrze-rsvp-settings-layout">';
         $this->showTabs();
+        echo '<div class="rrze-rsvp-settings-content">';
         $this->showSections();
-        echo '</div>', PHP_EOL;
+        echo '</div></div></div>', PHP_EOL;
     }
 
     /**
-     * Initialisierung und Registrierung der Bereiche und Felder.
+     * Register settings sections and visible fields while retaining defaults for hidden fields.
+     * Fixed-language groups keep their paired layout even on English-language websites.
+     *
+     * @return void
      */
     public function adminInit()
     {
+        $fieldSections = [];
         // Hinzufügen von Einstellungsbereichen
         foreach ($this->settingsSections as $section) {
+            if (!empty($section['custom'])) {
+                continue;
+            }
             if (isset($section['desc']) && !empty($section['desc'])) {
                 $section['desc'] = '<div class="inside">' . $section['desc'] . '</div>';
+                /** @return void Render the section description supplied by the settings definition. */
                 $callback = function () use ($section) {
-                    echo str_replace('"', '\"', $section['desc']);
+                    echo wp_kses_post($section['desc']);
                 };
             } elseif (isset($section['callback'])) {
                 $callback = $section['callback'];
@@ -364,13 +413,42 @@ class Settings
             }
 
             add_settings_section($this->settingsPrefix . $section['id'], $section['title'], $callback, $this->settingsPrefix . $section['id']);
+
+            foreach ($section['groups'] ?? [] as $groupKey => $group) {
+                $groupId = $this->settingsPrefix . $section['id'] . '-' . $groupKey;
+                $classes = 'rrze-rsvp-settings-group';
+                if (!empty($group['bilingual'])) {
+                    $classes .= ' rrze-rsvp-settings-template';
+                    if (!empty($group['always_show_languages']) || !Functions::isLocaleEnglish()) {
+                        $classes .= ' rrze-rsvp-settings-bilingual';
+                    }
+                }
+                add_settings_section($groupId, esc_html($group['title']),
+                    /** @return void Describe when the group's settings or message templates apply. */
+                    static function () use ($group): void {
+                        echo '<p class="description">' . esc_html($group['desc']) . '</p>';
+                        if (!empty($group['notice'])) {
+                            echo '<p class="description rrze-rsvp-settings-notice">' . esc_html($group['notice']) . '</p>';
+                        }
+                    },
+                    $this->settingsPrefix . $section['id'],
+                    ['before_section' => '<div class="%s">', 'after_section' => '</div>', 'section_class' => $classes]
+                );
+                foreach ($group['fields'] as $fieldName) {
+                    $fieldSections[$section['id'] . '_' . $fieldName] = $groupId;
+                }
+            }
         }
 
         // Hinzufügen von Einstellungsfelder
         foreach ($this->settingsFields as $section => $field) {
             foreach ($field as $option) {
+                // Keep hidden settings in the schema so saving another field preserves their values.
+                if (!empty($option['hidden'])) {
+                    continue;
+                }
                 if (isset($option['exception'])) {
-                    if (isset($option['exception']['locale']) && $option['exception']['locale'] = 'en' && Functions::isLocaleEnglish()) {
+                    if (($option['exception']['locale'] ?? '') === 'en' && Functions::isLocaleEnglish()) {
                         continue;
                     }
                 }
@@ -382,7 +460,8 @@ class Settings
                 $args = [
                     'id' => $name,
                     'class' => isset($option['class']) ? $option['class'] : $name,
-                    'label_for' => "{$section}[{$name}]",
+                    'label_for' => in_array($type, ['radio', 'multicheck'], true) ? ''
+                        : ($type === 'file' ? "{$section}[{$name}]" : "{$section}-{$name}"),
                     'desc' => isset($option['desc']) ? $option['desc'] : '',
                     'name' => $label,
                     'section' => $section,
@@ -395,9 +474,11 @@ class Settings
                     'min' => isset($option['min']) ? $option['min'] : '',
                     'max' => isset($option['max']) ? $option['max'] : '',
                     'step' => isset($option['step']) ? $option['step'] : '',
+                    'required' => !empty($option['required']),
                 ];
 
-                add_settings_field("{$section}[{$name}]", $label, $callback, $this->settingsPrefix . $section, $this->settingsPrefix . $section, $args);
+                $fieldSection = $fieldSections[$section . '_' . $name] ?? $this->settingsPrefix . $section;
+                add_settings_field("{$section}[{$name}]", $label, $callback, $this->settingsPrefix . $section, $fieldSection, $args);
 
                 if (in_array($type, ['color', 'file'])) {
                     add_action('admin_enqueue_scripts', [$this, $type . 'EnqueueScripts']);
@@ -407,6 +488,9 @@ class Settings
 
         // Registrieren der Einstellungen
         foreach ($this->settingsSections as $section) {
+            if (!empty($section['custom'])) {
+                continue;
+            }
             register_setting($this->settingsPrefix . $section['id'], $this->optionName, [$this, 'sanitizeOptions']);
         }
     }
@@ -442,11 +526,18 @@ class Settings
     }
 
     /**
-     * Enqueue Skripte und Style
+     * Load the settings stylesheet only on this plugin's settings screen.
+     *
+     * @param string $hookSuffix Current WordPress admin screen hook.
      * @return void
      */
-    public function adminEnqueueScripts()
+    public function adminEnqueueScripts($hookSuffix = '')
     {
+        if ($hookSuffix === $this->optionsPage) {
+            $path = dirname($this->pluginFile) . '/build/settings.css';
+            wp_enqueue_style('rrze-rsvp-settings', plugins_url('build/settings.css', $this->pluginFile), [],
+                is_file($path) ? (string) filemtime($path) : false);
+        }
         //        wp_register_script('wp-color-picker-settings', plugins_url('assets/js/wp-color-picker.js', plugin_basename($this->pluginFile)));
         wp_register_script('wp-media-settings', plugins_url('assets/js/wp-media.js', plugin_basename($this->pluginFile)));
     }
@@ -575,8 +666,10 @@ class Settings
     }
 
     /**
-     * Zeigt ein Kontrollkästchen (Checkbox) für ein Einstellungsfeld an.
-     * @param array   $args Argumente des Einstellungsfelds
+     * Render a checkbox, including its unchecked value and optional required confirmation.
+     *
+     * @param array<string, mixed> $args Field configuration, including the label and required flag.
+     * @return void
      */
     public function callbackCheckbox($args)
     {
@@ -595,11 +688,12 @@ class Settings
             $args['id']
         );
         $html .= sprintf(
-            '<input type="checkbox" class="checkbox" id="%2$s-%3$s" name="%1$s[%2$s_%3$s]" value="on" %4$s>',
+            '<input type="checkbox" class="checkbox" id="%2$s-%3$s" name="%1$s[%2$s_%3$s]" value="on" %4$s%5$s>',
             $this->optionName,
             $args['section'],
             $args['id'],
-            checked($value, 'on', false)
+            checked($value, 'on', false),
+            !empty($args['required']) ? ' required' : ''
         );
         $html .= sprintf(
             '%1$s</label>',

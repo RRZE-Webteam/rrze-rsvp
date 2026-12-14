@@ -1,6 +1,6 @@
 {
     "name": "rrze/rrze-rsvp",
-    "version": "2.11.8",
+    "version": "3.0.0",
     "require": {
         "cmb2/cmb2": "^2.11.0",
         "tecnickcom/tcpdf": "^6.8.2"
@@ -18,7 +18,25 @@
         ]
     },
     "scripts": {
-        "test": "php tests/booking-lifecycle.php"
+        "test": [
+            "php tests/booking-lifecycle.php",
+            "php tests/booking-picker.php",
+            "php tests/timeslot-compatibility.php",
+            "php tests/course-core.php",
+            "php tests/course-notifications.php",
+            "php tests/course-admin.php",
+            "php tests/course-frontend.php",
+            "php tests/course-module.php",
+            "php tests/mail-rendering.php",
+            "php tests/blocks.php",
+            "php tests/ldap-session.php",
+            "php tests/room-access-storage.php",
+            "php tests/room-access-departments.php",
+            "php tests/room-access-admin.php",
+            "php tests/room-access-bookings.php",
+            "php tests/booking-department.php",
+            "php tests/booking-export.php"
+        ]
     },
     "extra": {
         "installer-paths": {

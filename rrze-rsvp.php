@@ -3,7 +3,7 @@
 /*
 Plugin Name:        RRZE RSVP
 Plugin URI:         https://github.com/RRZE-Webteam/rrze-rsvp
-Version:            2.11.8
+Version:            3.0.0
 Description:        FAU Reservation Tool
 Author:             RRZE-Webteam
 Author URI:         https://blogs.fau.de/webworking/
@@ -37,16 +37,16 @@ register_deactivation_hook(__FILE__, __NAMESPACE__ . '\deactivation');
 
 add_action('plugins_loaded', __NAMESPACE__ . '\loaded');
 
-// Load the plugin's text domain for localization.
-add_action('init', fn() => load_plugin_textdomain('rrze-rsvp', false, dirname(plugin_basename(__FILE__)) . '/languages'));
-
 /**
- * Activation callback function.
+ * Initialize site roles and register post types before flushing rewrite rules.
+ *
+ * @return void
  */
 function activation()
 {
     Users::addRoleCaps();
-    Users::createBookingRole();
+    Courses\PostTypes::register();
+    (new Courses\Module())->upgradeRoles();
 
     $cpt = new CPT;
     $cpt->activation();
@@ -163,6 +163,7 @@ function loaded()
         return;
     }
 
-    // If there are no errors, create an instance of the 'Main' class and trigger its 'loaded' method.
-    (new Main(__FILE__))->onLoaded();
+    // Settings translate their defaults during construction. Wait for the site
+    // locale, while still registering all the plugin's init callbacks in time.
+    add_action('after_setup_theme', [new Main(__FILE__), 'onLoaded'], 0);
 }

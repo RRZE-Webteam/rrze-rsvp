@@ -16,13 +16,11 @@ class Functions
         'confirmed',
     ];
 
-    private const TIMESLOT_BLOCKING_BOOKING_STATUSES = [
-        'booked',
-        'customer-confirmed',
-        'confirmed',
-        'checked-in',
-        'checked-out',
-    ];
+    /** Room and seat reservations that prevent another booking for the same slot. */
+    public const SEAT_RESERVING_STATUSES = [...self::CANCELLABLE_BOOKING_STATUSES, 'checked-in'];
+
+    /** Checked-out bookings also protect the historical schedule. */
+    private const TIMESLOT_BLOCKING_BOOKING_STATUSES = [...self::SEAT_RESERVING_STATUSES, 'checked-out'];
 
     public static function formatDateGMT($timestamp)
     {
@@ -80,82 +78,80 @@ class Functions
     }
 
     /**
-     * getOccupancyByRoomIdNextHTML
-     * returns getOccupancyByRoomIdHTML() if there is an available seat for today; otherwise returns the next available timeslots 
-     * @param int $room_id (the room's post id)
-     * @return string
+     * Show today's occupancy or the next day with an available seat.
+     *
+     * @param int $room_id Room post ID.
+     * @return string Occupancy heading and table, or an availability notice.
      */
     public static function getOccupancyByRoomIdNextHTML(int $room_id): string
     {
-        $output = '';
-
         $duration = get_post_meta($room_id, 'rrze-rsvp-room-days-in-advance', true);
         $timestamp = current_time('timestamp');
         $today = date('Y-m-d', $timestamp);
         $start = $today;
         $end = date("Y-m-d", strtotime("+$duration day"));
 
-        $aRoomAvailability = self::getRoomAvailability($room_id, $start, $end);
+        $aRoomAvailability = self::getRoomAvailability($room_id, $start, $end, false);
 
         if (!$aRoomAvailability) {
-            return '<span class="rrze-rsvp-occupancy-title">' . sprintf(__('This room has no available seat within %u days.', 'rrze-rsvp'), $duration) . '</span>';
+            return '<p class="rrze-rsvp-occupancy-title">' . sprintf(esc_html__('This room has no available seat within %u days.', 'rrze-rsvp'), $duration) . '</p>';
         }
 
         if (isset($aRoomAvailability[$today])) {
-            // we have a seat for today
-            $output = '<span class="rrze-rsvp-occupancy-title">' . __('Room occupancy for today', 'rrze-rsvp') . '</span>';
-            $output .= self::getOccupancyByRoomIdHTML($room_id, true);
+            $title = __('Room occupancy for today', 'rrze-rsvp');
         } else {
-            // return the next available timeslots
             $nextAvailableDay = array_key_first($aRoomAvailability);
             $countSeats = count(array_values($aRoomAvailability[$nextAvailableDay])[0]);
-            $output = '<span class="rrze-rsvp-occupancy-title">' . __('This room has no available seat for today.', 'rrze-rsvp') . ' ' . _n('The next available seat is on', 'The next available seats are on', $countSeats, 'rrze-rsvp') . ' ' . self::dateFormat(strtotime($nextAvailableDay)) . '</span>';
-            $output .= self::getOccupancyByRoomIdHTML($room_id, true, strtotime($nextAvailableDay));
+            $timestamp = strtotime($nextAvailableDay);
+            $title = __('This room has no available seat for today.', 'rrze-rsvp') . ' '
+                . _n('The next available seat is on', 'The next available seats are on', $countSeats, 'rrze-rsvp')
+                . ' ' . self::dateFormat($timestamp);
         }
-        return $output;
+        return '<p class="rrze-rsvp-occupancy-title">' . esc_html($title) . '</p>'
+            . self::getOccupancyByRoomIdHTML($room_id, true, $timestamp);
     }
 
 
     /**
-     * getOccupancyByRoomIdHTML
-     * calls getOccupancyByRoomId and returns an HTML table with room's occupancy for given day (or today if no day is given)
-     * @param int $room_id (the room's post id)
-     * @param boolean $from_now (optional) : return timeslot-spans which end-time (H:i) is in the future 
-     * @param int $timestamp (optional, the timestampt to check occupancies at, default: current_time('timestamp') )
-     * @return string
+     * Render public seat availability with one column per time slot.
+     *
+     * @param int       $room_id   Room post ID.
+     * @param bool|null $from_now  Omit slots that have already ended at the given time.
+     * @param int       $timestamp WordPress local timestamp, or zero for now.
+     * @return string Scrollable occupancy table or an empty-state notice.
      */
-    public static function getOccupancyByRoomIdHTML(int $room_id, bool $from_now = NULL, int $timestamp = 0): string
+    public static function getOccupancyByRoomIdHTML(int $room_id, ?bool $from_now = null, int $timestamp = 0): string
     {
-
-
-        $seats_slots = self::getOccupancyByRoomId($room_id, $from_now, $timestamp);
-
-        if ($seats_slots) {
-            $output = '<table class="rsvp-room-occupancy"><tr>';
-            $output .= '<th>' . __('Seat', 'rrze-rsvp') . '</th>';
-            foreach ($seats_slots['room_slots'] as $room_slot) {
-                $output .= '<th scope="col"><span class="rrze-rsvp-timeslot">' . str_replace('-', ' - ', $room_slot) . '</span></th>';
-            }
-            $output .= '</tr>';
-            $aRoomSlots = $seats_slots['room_slots'];
-            unset($seats_slots['room_slots']);
-
-            foreach ($seats_slots as $seat_id => $aSlots) {
-                $output .= '<tr>';
-                $output .= '<th scope="row">' . get_the_title($seat_id) . '</th>';
-                foreach ($aRoomSlots as $slot) {
-                    $class = ($aSlots[$slot] ? 'available' : 'not-available');
-                    $output .= '<td><span class="' . $class . '">' . ($aSlots[$slot] ? 'available' : 'not-available') . '</span></td>';
-                }
-                $output .= '</tr>';
-            }
-            $output .= '</table>';
-        } else {
-            $output = '<div class="alert">' . __('This room has no seats for today.', 'rrze-rsvp') . '</div>';
+        $seats = self::getOccupancyByRoomId($room_id, $from_now, $timestamp);
+        if (!$seats) {
+            return '<div class="alert">' . esc_html__('This room has no seats for today.', 'rrze-rsvp') . '</div>';
         }
 
+        $slots = $seats['room_slots'];
+        unset($seats['room_slots']);
+        $output = '<div class="rsvp-occupancy-container" role="group" tabindex="0" aria-label="'
+            . esc_attr__('Room occupancy', 'rrze-rsvp') . '">';
+        $output .= '<table class="rsvp-room-occupancy"><thead><tr>';
+        $output .= '<th scope="col">' . esc_html__('Seat', 'rrze-rsvp') . '</th>';
+        foreach ($slots as $slot) {
+            // Keep the separator with the start time when a narrow column wraps.
+            $output .= '<th scope="col"><span class="rrze-rsvp-timeslot">'
+                . esc_html(str_replace('-', "\u{00A0}- ", $slot)) . '</span></th>';
+        }
+        $output .= '</tr></thead><tbody>';
 
-        return $output;
+        $free = esc_html__('Free', 'rrze-rsvp');
+        $unavailable = esc_html__('Unavailable', 'rrze-rsvp');
+        foreach ($seats as $seatId => $availability) {
+            $output .= '<tr><th scope="row">' . esc_html(get_the_title($seatId)) . '</th>';
+            foreach ($slots as $slot) {
+                $output .= $availability[$slot]
+                    ? '<td><span class="available">' . $free . '</span></td>'
+                    : '<td><span class="not-available">' . $unavailable . '</span></td>';
+            }
+            $output .= '</tr>';
+        }
+        return $output . '</tbody></table></div>';
     }
 
     /**
@@ -168,57 +164,23 @@ class Functions
      * @param int $timestamp (optional, the timestampt to check occupancies at, default: current_time('timestamp') )
      * @return array
      */
-    public static function getOccupancyByRoomId(int $room_id, bool $from_now = NULL, int $timestamp = 0): array
+    public static function getOccupancyByRoomId(int $room_id, ?bool $from_now = null, int $timestamp = 0): array
     {
+        $timestamp = $timestamp ?: current_time('timestamp');
+        $date = new \DateTimeImmutable(gmdate('Y-m-d H:i:s', $timestamp), wp_timezone());
+        $matrix = self::getRoomOccupancyDays($room_id, $date)->current();
+        $slots = $matrix['room_slots'];
+        unset($matrix['room_slots']);
         $data = [];
-        $timestamp = (!$timestamp ? current_time('timestamp') : $timestamp);
-        $thisDay = date('Y-m-d', $timestamp);
-        $thisDay_weeknumber = date('N', $timestamp);
-
-        // get timeslots for today for this room
-        $slots = self::getRoomSchedule($room_id); // liefert [wochentag-nummer][startzeit] = end-zeit;
-        $slots_thisDay_tmp = (isset($slots[$thisDay_weeknumber]) ? $slots[$thisDay_weeknumber] : []);
-
-        $slots_thisDay = [];
-        foreach ($slots_thisDay_tmp as $start => $end) {
-            $end_timestamp = strtotime($thisDay . ' ' . $end);
-            if ($from_now) {
-                if ($end_timestamp > $timestamp) {
-                    $slots_thisDay[] = $start . '-' . $end;
-                    $data['room_slots'][] =  $start . '-' . $end;
-                }
-            } else {
-                $slots_thisDay[] = $start . '-' . $end;
-                $data['room_slots'][] =  $start . '-' . $end;
+        foreach ($slots as $slot) {
+            [, $end] = explode(' - ', $slot);
+            if ($from_now && $end <= $date->format('H:i')) {
+                continue;
             }
-        }
-
-        // get seats for this room
-        $seatIds = get_posts([
-            'post_type' => 'seat',
-            'post_status' => 'publish',
-            'nopaging' => true,
-            'meta_key' => 'rrze-rsvp-seat-room',
-            'meta_value' => $room_id,
-            // 'fields' => 'ids',
-            'orderby' => 'title',
-            'order' => 'ASC'
-        ]);
-
-        // sort by title naturally
-        $seatSortedByTitle = [];
-        foreach ($seatIds as $seat) {
-            $seatSortedByTitle[$seat->ID] = $seat->post_title;
-        }
-        natsort($seatSortedByTitle);
-
-        foreach ($seatSortedByTitle as $seat_id => $title) {
-            $slots_free = self::getSeatAvailability($seat_id, $thisDay, $thisDay);
-            $slots_free_thisDay_tmp = (isset($slots_free[$thisDay]) ? $slots_free[$thisDay] : []);
-            $slots_free_thisDay = array_combine($slots_free_thisDay_tmp, $slots_free_thisDay_tmp); // set values to keys
-
-            foreach ($slots_thisDay as $timespan) {
-                $data[$seat_id][$timespan] = (isset($slots_free_thisDay[$timespan]) ? true : false);
+            $range = str_replace(' ', '', $slot);
+            $data['room_slots'][] = $range;
+            foreach ($matrix as $seat => $states) {
+                $data[$seat][$range] = $states[$slot] === 'available';
             }
         }
         return $data;
@@ -226,135 +188,222 @@ class Functions
 
 
     /**
-     * getOccupancyByRoomIdHTMLAdmin
-     * calls getOccupancyByRoomIdAdmin and returns an HTML table with room's occupancy for today 
-     * Note: css-classes are identical to status: confirmed, checked-in, available
-     * @param int $room_id (the room's post id)
-     * @return string
+     * Render today's slot totals and expandable seat lists in the administration language.
+     *
+     * @param int $room_id Published room ID.
+     * @return string Escaped occupancy view or a contextual empty state.
      */
     public static function getOccupancyByRoomIdHTMLAdmin(int $room_id): string
     {
-
-
-        $seats_slots = self::getOccupancyByRoomIdAdmin($room_id);
-
-        if ($seats_slots) {
-            $output = '<table class="rsvp-room-occupancy"><tr>';
-            $output .= '<th>' . __('Seat', 'rrze-rsvp') . '</th>';
-            foreach ($seats_slots['room_slots'] as $room_slot) {
-                $output .= '<th scope="col"><span class="rrze-rsvp-timeslot">' . $room_slot . '</span></th>';
-            }
-            $output .= '</tr>';
-            $aRoomSlots = $seats_slots['room_slots'];
-            unset($seats_slots['room_slots']);
-
-            foreach ($seats_slots as $seat_id => $aSlots) {
-                $output .= '<tr>';
-                $output .= '<th scope="row">' . get_the_title($seat_id) . '</th>';
-                foreach ($aRoomSlots as $slot) {
-                    $output .= '<td><span class="' . $aSlots[$slot] . '">' . $aSlots[$slot] . '</span></td>';
-                }
-                $output .= '</tr>';
-            }
-            $output .= '</table>';
-        } else {
-            $output = '<div class="alert">' . __('This room has no seats for today.', 'rrze-rsvp') . '</div>';
+        $matrix = self::getOccupancyByRoomIdAdmin($room_id);
+        $slots = $matrix['room_slots'];
+        unset($matrix['room_slots']);
+        $names = [];
+        foreach (array_keys($matrix) as $id) {
+            $names[$id] = get_the_title($id);
         }
-
-
-        return $output;
+        natcasesort($names);
+        $labels = [
+            'available' => __('Free', 'rrze-rsvp'),
+            'pending' => __('Awaiting confirmation', 'rrze-rsvp'),
+            'confirmed' => __('Reserved', 'rrze-rsvp'),
+            'checked-in' => __('Checked in', 'rrze-rsvp'),
+            'checked-out' => __('Checked out', 'rrze-rsvp'),
+            'unscheduled' => __('Not scheduled', 'rrze-rsvp'),
+        ];
+        $closed = self::roomClosedToday($room_id);
+        ob_start();
+        require __DIR__ . '/templates/admin/occupancy-slots.php';
+        return (string) ob_get_clean();
     }
 
+    /**
+     * Check the site's current calendar day against the room's saved closing dates.
+     *
+     * @param int $roomId Room post ID.
+     * @return bool Whether the published schedule is suspended today.
+     */
+    private static function roomClosedToday(int $roomId): bool
+    {
+        $days = (string) get_post_meta($roomId, 'rrze-rsvp-room-days-closed', true);
+        return in_array(current_time('Y-m-d'), preg_split('/\s+/', trim($days)), true);
+    }
 
     /**
-     * getOccupancyByRoomIdAdmin
-     * Returns an array('room_slots' with all timeslot-spans for given room, post_id of seat => array(timeslot-span => 'confirmed', 'checked-in' or 'available )) for today
-     * Example: given room has 3 seats; 1 seat is "confirmed" at 12:30-13:00 
-     * array(4) { ["room_slots"]=> array(3) { [0]=> string(13) "11:00 - 12:15" [1]=> string(13) "12:30 - 13:00" [2]=> string(13) "12:45 - 15:00" } [2244521]=> array(3) { ["11:00-12:15"]=> string(9) "available" ["12:30-13:00"]=> string(9) "available" ["12:45-15:00"]=> string(9) "available" } [2244522]=> array(3) { ["12:30-13:00"]=> string(9) "confirmed" ["11:00-12:15"]=> string(9) "available" ["12:45-15:00"]=> string(9) "available" } [2244523]=> array(3) { ["11:00-12:15"]=> string(9) "available" ["12:30-13:00"]=> string(9) "available" ["12:45-15:00"]=> string(9) "available" } }
-     * @param int $roomId (the room's post id)
-     * @return array
+     * Read all published seats and their booking states for the site's current day.
+     * Room bookings use legacy local clock timestamps. A booking outside today's
+     * schedule still appears, with the other seats marked as unscheduled.
+     *
+     * @param int $roomId Room post ID.
+     * @return array Chronological room_slots and seat IDs mapped to a status per interval.
      */
     public static function getOccupancyByRoomIdAdmin(int $roomId): array
     {
-        $data = [];
+        return self::getRoomOccupancyDays($roomId, current_datetime())->current();
+    }
 
-        $timestamp = current_time('timestamp');
-        $today = date('Y-m-d', $timestamp);
-        $today_weeknumber = date('N', $timestamp);
+    /**
+     * Yield occupancy one local calendar day at a time, using one booking query for
+     * the whole interval. Room bookings store local clock values as Unix timestamps.
+     *
+     * @param int $roomId Room post ID.
+     * @param \DateTimeImmutable $now Current time in the WordPress site timezone.
+     * @param int $daysAhead Last day to include, relative to today.
+     * @return \Generator<string,array> ISO date to chronological slots and the state of each published seat.
+     */
+    public static function getRoomOccupancyDays(int $roomId, \DateTimeImmutable $now, int $daysAhead = 0): \Generator
+    {
+        $today = $now->setTime(0, 0);
+        $last = $today->modify('+' . max(0, $daysAhead) . ' days');
+        $clock = strtotime($now->format('Y-m-d H:i:s') . ' UTC');
+        $closed = preg_split('/\s+/', trim((string) get_post_meta($roomId, 'rrze-rsvp-room-days-closed', true)));
 
-        // get timeslots for today for this room
-        $slots = self::getRoomSchedule($roomId); // liefert [wochentag-nummer][startzeit] = end-zeit;
-        $slots_today_tmp = (isset($slots[$today_weeknumber]) ? $slots[$today_weeknumber] : []);
-        $slots_today = [];
-        foreach ($slots_today_tmp as $start => $end) {
-            $slots_today[] = $start . ' - ' . $end;
-            $data['room_slots'][] =  $start . ' - ' . $end;
-        }
-
-        // get seats for this room
-        $aSeatIds = get_posts([
+        // Consultations use the first published seat, as in the room booking form.
+        $consultation = get_post_meta($roomId, 'rrze-rsvp-room-bookingmode', true) === 'consultation';
+        $seats = get_posts([
             'post_type' => 'seat',
             'post_status' => 'publish',
-            'nopaging' => true,
+            'numberposts' => $consultation ? 1 : -1,
             'meta_key' => 'rrze-rsvp-seat-room',
             'meta_value' => $roomId,
-            'fields' => 'ids',
-            'orderby' => 'title',
-            'order' => 'ASC'
+            'orderby' => 'date ID',
+            'order' => 'ASC',
         ]);
+        $bookings = $seats ? get_posts([
+            'post_type' => 'booking',
+            'post_status' => 'publish',
+            'numberposts' => -1,
+            'meta_query' => [
+                ['key' => 'rrze-rsvp-booking-seat', 'value' => wp_list_pluck($seats, 'ID'), 'compare' => 'IN'],
+                ['key' => 'rrze-rsvp-booking-status', 'value' => self::TIMESLOT_BLOCKING_BOOKING_STATUSES, 'compare' => 'IN'],
+                ['key' => 'rrze-rsvp-booking-start', 'value' => [strtotime($today->format('Y-m-d') . ' 00:00 UTC'), strtotime($last->format('Y-m-d') . ' 23:59:59 UTC')], 'compare' => 'BETWEEN', 'type' => 'NUMERIC'],
+            ],
+        ]) : [];
 
-        $end = date('Y-m-d H:i', strtotime($today . ' +23 hours, +59 minutes'));
-
-        foreach ($aSeatIds as $seatId) {
-            // get bookingIds for each seat that are confirmed oder checked-in
-            $aBookingIds = get_posts([
-                'post_type' => 'booking',
-                'post_status' => 'publish',
-                'fields' => 'ids',
-                'meta_query' => [
-                    [
-                        'key' => 'rrze-rsvp-booking-seat',
-                        'value'   => $seatId,
-                    ],
-                    [
-                        'key' => 'rrze-rsvp-booking-status',
-                        'value'   => ['confirmed', 'checked-in'],
-                        'compare' => 'IN'
-                    ],
-                    [
-                        'key'     => 'rrze-rsvp-booking-start',
-                        'value' => array(strtotime($today), strtotime($end)),
-                        'compare' => 'BETWEEN',
-                        'type' => 'numeric'
-                    ],
-                ],
-            ]);
-
-            if ($aBookingIds) {
-                foreach ($aBookingIds as $bookingId) {
-                    // set booking-status as value of key "startTime-endTime"
-                    $aBookingMeta = get_post_meta($bookingId);
-                    $timespan = date('H:i', $aBookingMeta['rrze-rsvp-booking-start'][0]) . ' - ' . date('H:i', $aBookingMeta['rrze-rsvp-booking-end'][0]);
-                    $data[$seatId][$timespan] = $aBookingMeta['rrze-rsvp-booking-status'][0];
-                }
+        $occupied = [];
+        $priority = ['checked-out' => 1, 'pending' => 2, 'confirmed' => 3, 'checked-in' => 4];
+        foreach ($bookings as $booking) {
+            $seat = (int) get_post_meta($booking->ID, 'rrze-rsvp-booking-seat', true);
+            $start = (int) get_post_meta($booking->ID, 'rrze-rsvp-booking-start', true);
+            $end = (int) get_post_meta($booking->ID, 'rrze-rsvp-booking-end', true);
+            $status = get_post_meta($booking->ID, 'rrze-rsvp-booking-status', true);
+            $end = $end ?: Utils::getEndOfDayTimestamp($start);
+            if ($end <= $start || ($status === 'checked-out' && $end > $clock)) {
+                continue;
             }
-
-            foreach ($slots_today as $timespan) {
-                $data[$seatId][$timespan] = (isset($data[$seatId][$timespan]) ? $data[$seatId][$timespan] : 'available');
+            $date = gmdate('Y-m-d', $start);
+            $slot = gmdate('H:i', $start) . ' - ' . gmdate('H:i', $end);
+            if ($status === 'booked' || $status === 'customer-confirmed') {
+                $status = 'pending';
+            }
+            $previous = $occupied[$date][$seat][$slot] ?? '';
+            if (($priority[$status] ?? 0) > ($priority[$previous] ?? 0)) {
+                $occupied[$date][$seat][$slot] = $status;
             }
         }
-        return $data;
+
+        for ($day = $today; $day <= $last; $day = $day->modify('+1 day')) {
+            $date = $day->format('Y-m-d');
+            $defaults = [];
+            if (!in_array($date, $closed, true)) {
+                $schedule = self::getRoomSchedule($roomId, false, strtotime($date . ' 12:00 UTC'));
+                foreach ($schedule[$day->format('N')] ?? [] as $start => $end) {
+                    $defaults[$start . ' - ' . $end] = 'available';
+                }
+            }
+            yield $date => self::occupancyIntervals($defaults, $occupied[$date] ?? [], $seats, $priority);
+            if (!$seats) {
+                return;
+            }
+        }
     }
 
+    /**
+     * Split the day wherever an opening or booking begins or ends.
+     * @param array $windows Scheduled ranges.
+     * @param array $occupied Actual ranges and statuses by seat.
+     * @param array $seats Published seats.
+     * @param array $priority Status precedence for historical overlaps.
+     * @return array Chronological, non-overlapping intervals and seat statuses.
+     */
+    private static function occupancyIntervals(array $windows, array $occupied, array $seats, array $priority): array
+    {
+        $ranges = $windows;
+        foreach ($occupied as $bookings) {
+            $ranges += $bookings;
+        }
+        $edges = [];
+        foreach (array_keys($ranges) as $range) {
+            [$start, $end] = explode(' - ', $range);
+            $edges[$start] = $edges[$end] = true;
+        }
+        $edges = array_keys($edges);
+        sort($edges);
+        $matrix = ['room_slots' => []];
+        foreach ($seats as $seat) {
+            $matrix[$seat->ID] = [];
+        }
+        for ($i = 1, $count = count($edges); $i < $count; ++$i) {
+            $from = $edges[$i - 1];
+            $to = $edges[$i];
+            $slot = "$from - $to";
+            $states = [];
+            $scheduled = false;
+            foreach ($ranges as $range => $unused) {
+                [$start, $end] = explode(' - ', $range);
+                if ($start > $from || $end < $to) {
+                    continue;
+                }
+                $scheduled = $scheduled || isset($windows[$range]);
+                foreach ($occupied as $seat => $bookings) {
+                    $state = $bookings[$range] ?? '';
+                    if (($priority[$state] ?? 0) > ($priority[$states[$seat] ?? ''] ?? 0)) {
+                        $states[$seat] = $state;
+                    }
+                }
+            }
+            if ($scheduled || $states) {
+                $matrix['room_slots'][] = $slot;
+                foreach ($seats as $seat) {
+                    $matrix[$seat->ID][$slot] = $states[$seat->ID] ?? ($scheduled ? 'available' : 'unscheduled');
+                }
+            }
+        }
+        return $matrix;
+    }
+
+    /**
+     * Link to the public room page and its dedicated signage view.
+     *
+     * @param int $roomId Published room ID.
+     * @return string Escaped links with support for all WordPress permalink formats.
+     */
     public static function getOccupancyLinks(int $roomId): string
     {
-        $url = esc_url(get_permalink($roomId));
-        return '<span class="rrze-rsvp-occupancylinktitle">' . __('Links to display the current room occupancy', 'rrze-rsvp') . '</span>: <span class="rrze-rsvp-occupancylink"><a href="' . $url . '" target="_blank">' . __('Normal website', 'rrze-rsvp') . '</a></span> <span class="rrze-rsvp-occupancylink"><a href="' . $url . '?format=embedded&show=occupancy_nextavailable" target="_blank">' . __('Website for public displays', 'rrze-rsvp') . '</a></span>';
+        $url = get_permalink($roomId);
+        $display = add_query_arg(['format' => 'embedded', 'show' => 'occupancy_nextavailable'], $url);
+        return '<a href="' . esc_url($url) . '">' . esc_html__('Open room page', 'rrze-rsvp') . '</a>'
+            . ' <a href="' . esc_url($display) . '">' . esc_html__('Open public display view', 'rrze-rsvp') . '</a>';
     }
 
-
+    /**
+     * Read a booking using its course or legacy room representation.
+     *
+     * Course dates use UTC timestamps; legacy room timestamps are not converted.
+     *
+     * @param int $bookingId Booking post ID.
+     * @return array Booking data, or an empty array when missing or course access is denied.
+     */
     public static function getBooking(int $bookingId): array
     {
+        if (self::isCourseBooking($bookingId)) {
+            // Legacy public callers must never obtain a private course participant DTO.
+            if (!current_user_can('edit_post', $bookingId)) {
+                return [];
+            }
+            $booking = (new Courses\Repository())->getBooking($bookingId);
+            return is_wp_error($booking) ? [] : $booking;
+        }
         $data = [];
 
         $post = get_post($bookingId);
@@ -399,8 +448,28 @@ class Functions
         return $data;
     }
 
+    /**
+     * Determine whether a booking belongs to an independent course occurrence.
+     *
+     * @param int $postId Booking post ID.
+     * @return bool Whether the direct course occurrence relationship exists.
+     */
+    public static function isCourseBooking(int $postId): bool
+    {
+        return (int) get_post_meta($postId, 'rrze-rsvp-booking-course-date', true) > 0;
+    }
+
+    /**
+     * Check whether the booking has ended in its own timestamp convention.
+     *
+     * @param int $postId Booking post ID.
+     * @return bool Whether its end lies in the past.
+     */
     public static function isBookingArchived(int $postId): bool
     {
+        if (self::isCourseBooking($postId)) {
+            return (int) get_post_meta($postId, 'rrze-rsvp-booking-end', true) < time();
+        }
         $now = current_time('timestamp');
         $start = absint(get_post_meta($postId, 'rrze-rsvp-booking-start', true));
         $end = absint(get_post_meta($postId, 'rrze-rsvp-booking-end', true));
@@ -413,6 +482,11 @@ class Functions
         return in_array($status, self::CANCELLABLE_BOOKING_STATUSES, true);
     }
 
+    /**
+     * @param int $roomId Room whose schedule is being edited.
+     * @param array $statuses Reservation states protecting an opening.
+     * @return array Cached bookings with actual times and their original duration policy.
+     */
     private static function getRoomBookingsByStatuses(int $roomId, array $statuses): array
     {
         $statuses = array_values(array_unique(array_map('strval', $statuses)));
@@ -456,6 +530,7 @@ class Functions
         }
 
         $bookings = [];
+        $flexibleRoom = RoomSlots::rule($roomId) !== null;
         foreach ($bookingIds as $bookingId) {
             $start = absint(get_post_meta($bookingId, 'rrze-rsvp-booking-start', true));
             $end = absint(get_post_meta($bookingId, 'rrze-rsvp-booking-end', true));
@@ -470,6 +545,7 @@ class Functions
                 'start' => $start,
                 'end' => $end,
                 'status' => $status,
+                'flexible' => $flexibleRoom || (bool) get_post_meta($bookingId, 'rrze-rsvp-booking-flexible', true),
             ];
         }
 
@@ -481,80 +557,52 @@ class Functions
         return self::getRoomBookingsByStatuses($roomId, self::TIMESLOT_BLOCKING_BOOKING_STATUSES);
     }
 
-    public static function timeslotCoversBooking(array $timeslot, int $bookingStart, int $bookingEnd): bool
+    /**
+     * Check the schedule row protecting a reservation, including its validity dates when requested.
+     * @param array $timeslot Saved or submitted opening window.
+     * @param int $bookingStart Local start timestamp.
+     * @param int $bookingEnd Local end timestamp.
+     * @param bool $flexible Whether a booking may occupy part of the window.
+     * @param bool $checkValidity Whether to enforce the row's date restrictions.
+     * @return bool Whether this window covers the protected booking.
+     */
+    public static function timeslotCoversBooking(array $timeslot, int $bookingStart, int $bookingEnd,
+        bool $flexible = false, bool $checkValidity = true): bool
     {
-        if ($bookingStart <= 0 || $bookingEnd <= 0) {
+        $weekdays = array_map('strval', (array) ($timeslot['rrze-rsvp-room-weekday'] ?? []));
+        $start = (string) ($timeslot['rrze-rsvp-room-starttime'] ?? '');
+        $end = (string) ($timeslot['rrze-rsvp-room-endtime'] ?? '');
+        if (!$start || !$end || $bookingStart <= 0 || $bookingEnd <= 0
+            || !in_array(gmdate('N', $bookingStart), $weekdays, true)) {
             return false;
         }
-
-        $weekdays = array_map('strval', (array) ($timeslot['rrze-rsvp-room-weekday'] ?? []));
-        $startTime = (string) ($timeslot['rrze-rsvp-room-starttime'] ?? '');
-        $endTime = (string) ($timeslot['rrze-rsvp-room-endtime'] ?? '');
-        $validFrom = self::normalizeTimeslotDate($timeslot['rrze-rsvp-room-timeslot-valid-from'] ?? '', false);
-        $validTo = self::normalizeTimeslotDate($timeslot['rrze-rsvp-room-timeslot-valid-to'] ?? '', true);
-
-        return date('H:i', $bookingStart) === $startTime
-            && date('H:i', $bookingEnd) === $endTime
-            && in_array(date('N', $bookingStart), $weekdays, true)
-            && $bookingStart >= $validFrom
-            && $bookingEnd <= $validTo;
+        $from = gmdate('H:i', $bookingStart);
+        $to = gmdate('H:i', $bookingEnd);
+        $covers = $flexible ? $from >= $start && $to <= $end : $from === $start && $to === $end;
+        return $covers && (!$checkValidity
+            || ($bookingStart >= self::normalizeTimeslotDate($timeslot['rrze-rsvp-room-timeslot-valid-from'] ?? '', false)
+                && $bookingEnd <= self::normalizeTimeslotDate($timeslot['rrze-rsvp-room-timeslot-valid-to'] ?? '', true)));
     }
 
-    public static function getBookingsNotCoveredByTimeslots(
-        array $timeslots,
-        array $bookings,
-        bool $checkValidity = true
-    ): array
+    /**
+     * @param array $timeslots Proposed schedule.
+     * @param array $bookings Protected reservations, including historical flexible bookings.
+     * @param bool $checkValidity Whether validity dates participate in the coverage check.
+     * @return array Reservations without a covering window.
+     */
+    public static function getBookingsNotCoveredByTimeslots(array $timeslots, array $bookings, bool $checkValidity = true): array
     {
-        $uncoveredBookings = [];
-
+        $uncovered = [];
         foreach ($bookings as $booking) {
-            $covered = false;
-
             foreach ($timeslots as $timeslot) {
-                if (
-                    is_array($timeslot)
-                    && (
-                        $checkValidity
-                            ? self::timeslotCoversBooking(
-                                $timeslot,
-                                (int) ($booking['start'] ?? 0),
-                                (int) ($booking['end'] ?? 0)
-                            )
-                            : self::timeslotScheduleCoversBooking(
-                                $timeslot,
-                                (int) ($booking['start'] ?? 0),
-                                (int) ($booking['end'] ?? 0)
-                            )
-                    )
-                ) {
-                    $covered = true;
-                    break;
+                if (is_array($timeslot) && self::timeslotCoversBooking($timeslot, (int) $booking['start'],
+                    (int) $booking['end'], !empty($booking['flexible']), $checkValidity)) {
+                    continue 2;
                 }
             }
-
-            if (!$covered) {
-                $uncoveredBookings[] = $booking;
-            }
+            $uncovered[] = $booking;
         }
-
-        return $uncoveredBookings;
-    }
-
-    private static function timeslotScheduleCoversBooking(
-        array $timeslot,
-        int $bookingStart,
-        int $bookingEnd
-    ): bool {
-        if ($bookingStart <= 0 || $bookingEnd <= 0) {
-            return false;
-        }
-
-        $weekdays = array_map('strval', (array) ($timeslot['rrze-rsvp-room-weekday'] ?? []));
-
-        return date('H:i', $bookingStart) === (string) ($timeslot['rrze-rsvp-room-starttime'] ?? '')
-            && date('H:i', $bookingEnd) === (string) ($timeslot['rrze-rsvp-room-endtime'] ?? '')
-            && in_array(date('N', $bookingStart), $weekdays, true);
+        return $uncovered;
     }
 
     private static function normalizeTimeslotDate($value, bool $endOfDay): int
@@ -591,8 +639,17 @@ class Functions
         }
     }
 
+    /**
+     * Check manual deletion rules without bypassing course retention.
+     *
+     * @param int $postId Booking post ID.
+     * @return bool Whether a legacy booking can be manually deleted.
+     */
     public static function canDeleteBooking(int $postId): bool
     {
+        if (self::isCourseBooking($postId)) {
+            return false;
+        }
         $post = get_post($postId);
         if (!$post || $post->post_type !== 'booking') {
             return false;
@@ -711,151 +768,19 @@ class Functions
      * @param string $start start date of the period (format 'Y-m-d')
      * @param string $end end date of the period (format 'Y-m-d')
      * @param bool $showPast include timeslots that ended in the past?
+     * @param bool $daysOnly Return only the first bookable slot per day for calendar markers.
      * @return array ['date(Y-m-d)']['timeslot(H:i-H:i)'] = [seat_id, seat_id...]
      */
-    public static function getRoomAvailability($room_id, $start, $end, $showPast = true)
+    public static function getRoomAvailability($room_id, $start, $end, $showPast = true, bool $daysOnly = false)
     {
-        $availability = [];
-        $room_availability = [];
-        // Array aus verfügbaren Timeslots des Raumes erstellen
-        $slots = self::getRoomSchedule($room_id, true);
-        $room_meta = get_post_meta($room_id);
-        $days_blocked_raw = isset($room_meta['rrze-rsvp-room-days-closed']) ? $room_meta['rrze-rsvp-room-days-closed'][0] : '';
-        $days_blocked = explode("\n", str_replace("\r", '', $days_blocked_raw));
-        // Array aus bereits gebuchten Plätzen im Zeitraum erstellen
-        $bookingMode = isset($room_meta['rrze-rsvp-room-bookingmode']) ? $room_meta['rrze-rsvp-room-bookingmode'][0] : '';
-        $args_seats = [
-            'post_type' => 'seat',
-            'post_status' => 'publish',
-            'meta_key' => 'rrze-rsvp-seat-room',
-            'meta_value' => $room_id,
-            'orderby' => 'date',
-            'order' => 'ASC',
-        ];
-        if ($bookingMode == 'consultation') {
-            $args_seats['numberposts'] = 1;
-        } else {
-            $args_seats['nopaging'] = true;
-        }
-        $seats = get_posts($args_seats);
-
-        $seat_ids = [];
-        $seats_booked = [];
-        if ($start == $end) {
-            $end = date('Y-m-d H:i', strtotime($start . ' +23 hours, +59 minutes'));
-        } else {
-            $end = date('Y-m-d H:i', strtotime($end . ' +23 hours, +59 minutes'));
-        }
-        foreach ($seats as $seat) {
-            $seat_ids[] = $seat->ID;
-            $bookings = get_posts([
-                'post_type' => 'booking',
-                'post_status' => 'publish',
-                'nopaging' => true,
-                'meta_query' => [
-                    [
-                        'key' => 'rrze-rsvp-booking-seat',
-                        'value'   => $seat->ID,
-                    ],
-                    [
-                        'key' => 'rrze-rsvp-booking-status',
-                        'value'   => ['confirmed', 'checked-in'],
-                        'compare' => 'IN'
-                    ],
-                    [
-                        'key'     => 'rrze-rsvp-booking-start',
-                        'value' => array(strtotime($start), strtotime($end)),
-                        'compare' => 'BETWEEN',
-                        'type' => 'numeric'
-                    ],
-                ],
-            ]);
-            foreach ($bookings as $booking) {
-                $booking_meta = get_post_meta($booking->ID);
-                $booking_start = $booking_meta['rrze-rsvp-booking-start'][0];
-                //$seats_booked[$seat->ID][date('Y-m-d', $booking_date)] = $booking_time;
-                $seats_booked[$booking_start][] = $seat->ID;
-            }
-        }
-
-        // Tageweise durch den Zeitraum loopen, um die Verfügbarkeit je Wochentag zu ermitteln
-        $loopstart = strtotime($start);
-        $loopend = strtotime($end);
-        while ($loopstart <= $loopend) {
-            $weekday = date('w', $loopstart);
-            $dateday = date('Y-m-d', $loopstart);
-            if ($weekday == '0') $weekday = '7';
-            if (isset($slots[$weekday]) && !in_array($dateday, $days_blocked)) {
-                foreach ($slots[$weekday] as $valid => $slot_infos) {
-                    $valid_array = explode('-', $valid);
-                    $valid_from = $valid_array[0];
-                    $valid_to = $valid_array[1];
-                    $time_parts = explode(':', $slot_infos['start']);
-                    if (($valid_from != 'unlimited' && $valid_to != 'unlimited' && $loopstart >= $valid_from && $loopstart <= $valid_to)
-                        || ($valid_from != 'unlimited' && $valid_to == 'unlimited' && $loopstart >= $valid_from)
-                        || ($valid_from == 'unlimited' && $valid_to != 'unlimited' && $loopstart <= $valid_to)
-                        || ($valid_from == 'unlimited' && $valid_to == 'unlimited')
-                    ) {
-                        $room_availability[strtotime('+' . intval($time_parts[0]) . ' hours, + ' . $time_parts[1] . ' minutes', $loopstart)] = $seat_ids;
-                    }
-                }
-            }
-            $loopstart = strtotime("+1 day", $loopstart);
-        }
-
-        // Bereits gebuchte Plätze aus Array $room_availability entfernen
-        foreach ($seats_booked as $timestamp => $v) {
-            foreach ($v as $k => $seat_booked) {
-                if (isset($room_availability[$timestamp])) {
-                    $key = array_search($seat_booked, $room_availability[$timestamp]);
-                    if ($key !== false) {
-                        unset($room_availability[$timestamp][$key]);
-                    }
-                    if (empty($room_availability[$timestamp])) {
-                        unset($room_availability[$timestamp]);
-                    }
-                }
-            }
-        }
-        ksort($room_availability);
-
-        // Für Kalender aus Array-Ebene Timestamp zwei Ebenen (Tag / Zeit) machen
-        foreach ($room_availability as $timestamp => $v) {
-            $weekday = (date('w', $timestamp));
-            if ($weekday == '0') $weekday = '7';
-            $start = date('H:i', $timestamp);
-            foreach ($slots[$weekday] as $valid => $data) {
-                $valid_array = explode('-', $valid);
-                $valid_from = $valid_array[0];
-                $valid_to = $valid_array[1] == 'unlimited' ? 'unlimited' : strtotime('+23 hours, +59 minutes', intval($valid_array[1]));
-                if (($valid_from != 'unlimited' && $valid_to != 'unlimited' && $timestamp >= $valid_from && $timestamp <= $valid_to)
-                    || ($valid_from != 'unlimited' && $valid_to == 'unlimited' && $timestamp >= $valid_from)
-                    || ($valid_from == 'unlimited' && $valid_to != 'unlimited' && $timestamp <= $valid_to)
-                    || ($valid_from == 'unlimited' && $valid_to == 'unlimited')
-                ) {
-                    if ($data['start'] == $start) {
-                        $end = $data['end'];
-                    }
-                }
-            }
-            // remove past timeslots from today if needed
-            if ($showPast == false) {
-                $endTimestamp = strtotime(date('Y-m-d', $timestamp) . ' ' . $end);
-                if ($endTimestamp <= current_time('timestamp')) {
-                    continue;
-                }
-            }
-            $availability[date('Y-m-d', $timestamp)][$start . '-' . $end] = $v;
-        }
-        //echo Helper::get_html_var_dump($availability);
-        return $availability;
+        return RoomSlots::available((int) $room_id, $start, $end, $showPast, daysOnly: $daysOnly)['slots'];
     }
 
     /**
      * getSeatAvailability
      * Returns an array of dates/timeslots where the seat is available, for a defined period.
      * Array structure: date => timeslot
-     * @param string $room the seat's post id
+     * @param int $seat The seat post ID.
      * @param string $start start date of the period (format 'Y-m-d')
      * @param string $end end date of the period (format 'Y-m-d')
      * @param bool $showPast include timeslots that ended in the past?
@@ -863,89 +788,9 @@ class Functions
      */
     public static function getSeatAvailability($seat, $start, $end, $showPast = true)
     {
-        $availability = [];
-        $seat_availability = [];
-        $timeslots_booked = [];
-
-        // Array aus verfügbaren Timeslots des Raumes erstellen
-        $room_id = get_post_meta($seat, 'rrze-rsvp-seat-room', true);
-        $slots = self::getRoomSchedule($room_id, true);
-        $days_blocked_raw = get_post_meta($room_id, 'rrze-rsvp-room-days-closed', true);
-        $days_blocked = explode("\n", str_replace("\r", '', $days_blocked_raw));
-        // Array aus bereits gebuchten Plätzen im Zeitraum erstellen
-        if ($start == $end) {
-            $end = date('Y-m-d H:i', strtotime($start . ' +23 hours, +59 minutes'));
-        }
-        $bookings = get_posts([
-            'post_type' => 'booking',
-            'post_status' => 'publish',
-            'nopaging' => true,
-            'meta_query' => [
-                'relation' => 'AND',
-                [
-                    'key' => 'rrze-rsvp-booking-seat',
-                    'value'   => $seat,
-                ],
-                [
-                    'key' => 'rrze-rsvp-booking-status',
-                    'value'   => ['booked', 'confirmed', 'checked-in'],
-                    'compare' => 'IN'
-                ],
-                [
-                    'key'     => 'rrze-rsvp-booking-start',
-                    'value' => array(strtotime($start), strtotime($end)),
-                    'compare' => 'BETWEEN',
-                    'type' => 'numeric'
-                ],
-            ],
-        ]);
-
-        foreach ($bookings as $booking) {
-            $booking_meta = get_post_meta($booking->ID);
-            $booking_start = $booking_meta['rrze-rsvp-booking-start'][0];
-            $timeslots_booked[] = $booking_start;
-        }
-
-        // Tageweise durch den Zeitraum loopen, um die Verfügbarkeit je Wochentag zu ermitteln
-        $loopstart = strtotime($start);
-        $loopend = strtotime($end);
-        while ($loopstart <= $loopend) {
-            $weekday = date('N', $loopstart);
-            $dateday = date('Y-m-d', $loopstart);
-            if (isset($slots[$weekday]) && !in_array($dateday, $days_blocked)) {
-                foreach ($slots[$weekday] as $valid  => $slot_infos) {
-                    $valid_array = explode('-', $valid);
-                    $valid_from = $valid_array[0];
-                    $valid_to = $valid_array[1];
-                    $starttime = $slot_infos['start'];
-                    $start_parts = explode(':', $starttime);
-                    $end_parts = explode(':', $slot_infos['end']);
-                    $timestamp = strtotime('+' . $start_parts[0] . ' hours, + ' . $start_parts[1] . ' minutes', $loopstart);
-                    $timestamp_end = strtotime('+' . $end_parts[0] . ' hours, + ' . $end_parts[1] . ' minutes', $loopstart);
-                    if (!in_array($timestamp, $timeslots_booked)) {
-                        if (($valid_from != 'unlimited' && $valid_to != 'unlimited' && $loopstart >= $valid_from && $loopstart <= $valid_to)
-                            || ($valid_from != 'unlimited' && $valid_to == 'unlimited' && $loopstart >= $valid_from)
-                            || ($valid_from == 'unlimited' && $valid_to != 'unlimited' && $loopstart <= $valid_to)
-                            || ($valid_from == 'unlimited' && $valid_to == 'unlimited')
-                        ) {
-                            $seat_availability[$timestamp] = $timestamp_end;
-                        }
-                    }
-                }
-            }
-            $loopstart = strtotime("+1 day", $loopstart);
-        }
-        ksort($seat_availability);
-
-        // Für Ausgabe Timestamp zwei Ebenen (Tag / Zeit) machen
-        foreach ($seat_availability as $timestamp => $timestamp_end) {
-            if ($showPast == false && $timestamp_end <= current_time('timestamp')) {
-                continue;
-            }
-            $availability[date('Y-m-d', $timestamp)][] = date('H:i', $timestamp) . '-' . date('H:i', $timestamp_end);
-        }
-
-        return $availability;
+        $room = (int) get_post_meta($seat, 'rrze-rsvp-seat-room', true);
+        $result = RoomSlots::available($room, $start, $end, $showPast, null, (int) $seat);
+        return array_map('array_keys', $result['slots']);
     }
 
     /**
@@ -987,13 +832,15 @@ class Functions
      * getRoomSchedule
      * Returns an array of timeslots per weekday for a specific room.
      * @param int $room_id
-     * @param boolean $with_duration = false
+     * @param bool $with_duration Whether to include rule validity in the returned schedule.
+     * @param int|null $referenceTime Legacy local clock timestamp used to select active rules, defaulting to now.
      * @return array [weekday_number(1-7)][starttime(H:i)] => endtime(H:i) [if $with_duration == false]
      * @return array [weekday_number(1-7)][valid_from-valid_to][start] => starttime(H:i) / [end] => endtime(H:i) [if $with_duration == true]
      */
-    public static function getRoomSchedule($room_id, $with_duration = false)
+    public static function getRoomSchedule($room_id, $with_duration = false, ?int $referenceTime = null)
     {
         $schedule = [];
+        $flexible = RoomSlots::rule((int) $room_id) !== null;
         $room_timeslots = get_post_meta($room_id, 'rrze-rsvp-room-timeslots', true);
         if (is_array($room_timeslots)) {
             foreach ($room_timeslots as $week) {
@@ -1009,13 +856,15 @@ class Functions
                                 $schedule[$day][$valid_from . '-' . $valid_to . '-' . $week['rrze-rsvp-room-starttime'] . '-' . $week['rrze-rsvp-room-endtime']]['start'] = $week['rrze-rsvp-room-starttime'];
                                 $schedule[$day][$valid_from . '-' . $valid_to . '-' . $week['rrze-rsvp-room-starttime'] . '-' . $week['rrze-rsvp-room-endtime']]['end']   = $week['rrze-rsvp-room-endtime'];
                             } else {
-                                $now = current_time('timestamp');
+                                $now = $referenceTime ?? current_time('timestamp');
                                 if (($valid_from != 'unlimited' && $valid_to != 'unlimited' && $now >= $valid_from && $now <= $valid_to)
                                     || ($valid_from != 'unlimited' && $valid_to == 'unlimited' && $now >= $valid_from)
                                     || ($valid_from == 'unlimited' && $valid_to != 'unlimited' && $now <= $valid_to)
                                     || ($valid_from == 'unlimited' && $valid_to == 'unlimited')
                                 ) {
-                                    $schedule[$day][$week['rrze-rsvp-room-starttime']] = $week['rrze-rsvp-room-endtime'];
+                                    $start = $week['rrze-rsvp-room-starttime'];
+                                    $end = $week['rrze-rsvp-room-endtime'];
+                                    $schedule[$day][$start] = $flexible ? max($schedule[$day][$start] ?? '', $end) : $end;
                                 }
                             }
                         }
@@ -1081,33 +930,4 @@ class Functions
         return http_build_query($queryAry);
     }
 
-    public static function getAdditionalEmail()
-    {
-        $aContactSelect = get_transient('rrze_rsvp_additional_email_cache');
-
-        if (!empty($aContactSelect)) {
-            return $aContactSelect;
-        }
-
-        $aContactSelect = [];
-
-        $aPersons = \FAU_Person\Data::get_contactdata();
-
-        if (!empty($aPersons)) {
-            $aContactSelect = [
-                '0' => '-- ' . __('None', 'rrze-rsvp') . ' --'
-            ];
-
-            foreach ($aPersons as $ID => $val) {
-                // $email = get_post_meta('1400', 'fau_person_email', true); // not all emails are stored as meta field, f.e. postID == 1400 isn't
-                $aDetails = \FAU_Person\Data::get_kontakt_data($ID);
-                $email = $aDetails['email'];
-
-                $aContactSelect[$email] = $val;
-            }
-        }
-        set_transient('rrze_rsvp_additional_email_cache', $aContactSelect, DAY_IN_SECONDS);
-
-        return $aContactSelect;
-    }
 }

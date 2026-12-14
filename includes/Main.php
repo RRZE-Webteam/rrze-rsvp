@@ -27,8 +27,15 @@ class Main
         $this->pluginFile = $pluginFile;
     }
 
+    /**
+     * Register room functionality, department history, authorized exports and courses.
+     *
+     * @return void
+     */
     public function onLoaded()
     {
+        load_plugin_textdomain('rrze-rsvp', false, dirname(plugin_basename($this->pluginFile)) . '/languages');
+
         // Settings
         $settings = new Settings($this->pluginFile);
         $settings->onLoaded();
@@ -40,6 +47,8 @@ class Main
         // CMB2
         $metaboxes = new Metaboxes;
         $metaboxes->onLoaded();
+        (new Access\BookingDepartmentAdmin())->onLoaded();
+        (new Export\Admin())->onLoaded();
 
         // Tracking
         if (CORONA_MODE) {
@@ -48,7 +57,8 @@ class Main
         }
 
         // Shortcodes
-        new Bookings($settings);
+        $bookings = new Bookings($settings);
+        (new Blocks\BookingBlock())->onLoaded($bookings);
         new Availability($settings);
         new QR();
 
@@ -69,6 +79,8 @@ class Main
 
         $actions = new Actions;
         $actions->onLoaded();
+
+        (new Courses\Module())->onLoaded();
 
         // Enqueue scripts
         add_action('admin_enqueue_scripts', [$this, 'adminEnqueueScripts']);
@@ -113,7 +125,7 @@ class Main
         }
 
         $template = '';
-        if (isset($_GET['require-auth']) && wp_verify_nonce($_GET['require-auth'], 'require-auth')) {
+        if (!isset($_REQUEST['rsvp_instance']) && isset($_GET['require-auth']) && wp_verify_nonce($_GET['require-auth'], 'require-auth')) {
             $idm = new IdM;
             $ldap = new LDAP;
             if (!$idm->isAuthenticated() && !$ldap->isAuthenticated()) {
@@ -121,7 +133,7 @@ class Main
             }
         } elseif (
             isset($_REQUEST['nonce']) &&
-            wp_verify_nonce($_REQUEST['nonce'], 'rsvp-availability')
+            !isset($_REQUEST['rsvp_instance']) && wp_verify_nonce($_REQUEST['nonce'], 'rsvp-availability')
         ) {
             $template = plugin()->getPath('includes/templates') . 'single-form.php';
         } elseif ($post->post_type == 'room') {
@@ -138,8 +150,16 @@ class Main
         exit;
     }
 
+    /**
+     * Start legacy seat authentication only for room/seat booking requests.
+     *
+     * @return void
+     */
     public function maybeAuthenticate()
     {
+        if (isset($_REQUEST['id']) && Functions::isCourseBooking(absint($_REQUEST['id']))) {
+            return;
+        }
         // Check In/Out (seat)
         if (isset($_REQUEST['nonce']) && wp_verify_nonce($_REQUEST['nonce'], 'rrze-rsvp-seat-check-inout')) {
             $idm = new IdM;
@@ -159,6 +179,9 @@ class Main
     public function skipCache(): bool
     {
         global $post_type;
+        if (has_block('rrze-rsvp/course-booking') || is_page('rsvp-course-booking')) {
+            return true;
+        }
         if (in_array($post_type, array_keys(Capabilities::getCurrentCptArgs()))) {
             return true;
         }
@@ -173,6 +196,11 @@ class Main
         }
     }
 
+    /**
+     * Load admin assets and translated configuration for RSVP editing screens.
+     *
+     * @return void
+     */
     public function adminEnqueueScripts()
     {
         global $post_type;
@@ -181,7 +209,7 @@ class Main
             'rrze-rsvp-admin-menu',
             plugins_url('build/menu.css', plugin()->getBasename()),
             [],
-            plugin()->getVersion()
+            $this->getAssetVersion('menu.css')
         );
 
         if (!in_array($post_type, array_keys(Capabilities::getCurrentCptArgs()))) {
@@ -192,14 +220,14 @@ class Main
             'rrze-rsvp-admin',
             plugins_url('build/admin.css', plugin()->getBasename()),
             [],
-            plugin()->getVersion()
+            $this->getAssetVersion('admin.css')
         );
 
         wp_enqueue_script(
             'rrze-rsvp-admin',
             plugins_url('build/admin.js', plugin()->getBasename()),
             ['jquery'],
-            plugin()->getVersion()
+            $this->getAssetVersion('admin.js')
         );
 
         wp_localize_script('rrze-rsvp-admin', 'rrze_rsvp_admin', array(
@@ -210,6 +238,8 @@ class Main
             'text_confirmed' => _x('Confirmed', 'Booking', 'rrze-rsvp'),
             'ajaxurl' => admin_url('admin-ajax.php'),
             'booking_action_nonce' => wp_create_nonce('rrze-rsvp-booking-action'),
+            'timeslots' => $post_type === 'room' ? $this->getTimeslotEditorLabels() : null,
+            'closedDays' => $post_type === 'room' ? $this->getClosedDaysEditorLabels() : null,
             // Strings für CPT Booking Backend
             'alert_no_seat_date' => __('Please select a seat first.', 'rrze-rsvp')
         ));
@@ -231,23 +261,111 @@ class Main
         }
     }
 
+    /**
+     * Invalidate cached bundles whenever their compiled content is updated.
+     *
+     * @param string $filename Bundle filename within the build directory.
+     * @return string Plugin version with an asset modification timestamp.
+     */
+    protected function getAssetVersion(string $filename): string
+    {
+        $path = dirname(__DIR__) . '/build/' . $filename;
+        return plugin()->getVersion() . (is_file($path) ? '.' . filemtime($path) : '');
+    }
+
+    /**
+     * Provide translated schedule controls and distinguish saved legacy rules.
+     *
+     * @return array Labels and flags used by the progressive schedule editor.
+     */
+    protected function getTimeslotEditorLabels(): array
+    {
+        $timeslots = get_post_meta(get_the_ID(), 'rrze-rsvp-room-timeslots', true);
+
+        return [
+            'hasSavedTimeslots' => is_array($timeslots) && !empty($timeslots),
+            'type' => __('Schedule type', 'rrze-rsvp'),
+            'single' => __('Single date', 'rrze-rsvp'),
+            'weekly' => __('Weekly', 'rrze-rsvp'),
+            'date' => __('Date', 'rrze-rsvp'),
+            'singleHelp' => __('Bookable only on this date. Add another time slot for additional dates.', 'rrze-rsvp'),
+            'weeklyHelp' => __('Repeats on the selected weekdays. Optionally limit the date range below.', 'rrze-rsvp'),
+            'chooseDate' => __('Choose a date and time.', 'rrze-rsvp'),
+            'chooseWeekdays' => __('Choose weekdays and a time.', 'rrze-rsvp'),
+            'from' => __('from', 'rrze-rsvp'),
+            'until' => __('until', 'rrze-rsvp'),
+            'unlimited' => __('No date limit', 'rrze-rsvp'),
+            'locked' => __('Bookings exist for this time slot. Its schedule type, weekdays and times are protected.', 'rrze-rsvp'),
+            'dateRequired' => __('Please select a date for this time slot.', 'rrze-rsvp'),
+            'weekdayRequired' => __('Please select at least one weekday.', 'rrze-rsvp'),
+            'invalidDate' => __('Please enter a valid date.', 'rrze-rsvp'),
+            'dateOrder' => __('The end date must not be before the start date.', 'rrze-rsvp'),
+            'timeRequired' => __('Please enter start and end times in HH:MM format.', 'rrze-rsvp'),
+            'durationMultiple' => __('Enter a multiple of the interval.', 'rrze-rsvp'),
+            'durationOrder' => __('Maximum duration must be at least the minimum duration.', 'rrze-rsvp'),
+            'timeOrder' => __('The end time must be after the start time on the same day.', 'rrze-rsvp'),
+        ];
+    }
+
+    /**
+     * Supply calendar labels and site-local date conventions for closed days.
+     *
+     * @return array Translated controls and WordPress calendar settings.
+     */
+    protected function getClosedDaysEditorLabels(): array
+    {
+        return [
+            'today' => current_time('Y-m-d'),
+            'firstDay' => max(0, min(6, (int) get_option('start_of_week', 1))),
+            'calendar' => __('Closed days calendar', 'rrze-rsvp'),
+            'help' => __('Select closed days in the calendar. Highlighted days are closed; click again to remove them.', 'rrze-rsvp'),
+            'previous' => __('Previous month', 'rrze-rsvp'),
+            'next' => __('Next month', 'rrze-rsvp'),
+            'currentMonth' => __('Current month', 'rrze-rsvp'),
+            'selected' => __('Selected closed days', 'rrze-rsvp'),
+            'empty' => __('No closed days selected.', 'rrze-rsvp'),
+            /* translators: %s: Localized calendar date. */
+            'remove' => __('Remove closed day: %s', 'rrze-rsvp'),
+            'textList' => __('Date list (YYYY-MM-DD)', 'rrze-rsvp'),
+            'invalid' => __('Some lines cannot be displayed in the calendar. Enter one valid date per line (YYYY-MM-DD), without spaces. Your text is retained.', 'rrze-rsvp'),
+        ];
+    }
+
+    /**
+     * Register booking assets and translated labels for progressive enhancement.
+     *
+     * @return void
+     */
     public function wpEnqueueScripts()
     {
         wp_register_style(
             'rrze-rsvp-shortcode',
             plugins_url('build/shortcode.css', plugin()->getBasename()),
             [],
-            plugin()->getVersion()
+            $this->getAssetVersion('shortcode.css')
         );
         wp_register_script(
             'rrze-rsvp-shortcode',
             plugins_url('build/shortcode.js', plugin()->getBasename()),
             ['jquery'],
-            plugin()->getVersion()
+            $this->getAssetVersion('shortcode.js')
         );
-        wp_localize_script('rrze-rsvp-shortcode', 'rsvp_ajax', [
+        wp_localize_script('rrze-rsvp-shortcode', 'rsvp_booking', [
             'ajax_url' => admin_url('admin-ajax.php'),
             'nonce' => wp_create_nonce('rsvp-ajax-nonce'),
+            'picker' => [
+                'loading' => __('Loading availability…', 'rrze-rsvp'),
+                'loadingTimes' => __('Loading available times…', 'rrze-rsvp'),
+                'loadingMonth' => __('Loading calendar month…', 'rrze-rsvp'),
+                'changed' => __('This booking form has expired or changed. Please reload the page.', 'rrze-rsvp'),
+                'monthError' => __('The calendar month could not be loaded. Your selection is unchanged.', 'rrze-rsvp'),
+                'updated' => __('Availability updated.', 'rrze-rsvp'),
+                'error' => __('Availability could not be loaded. Please try again.', 'rrze-rsvp'),
+                'chooseDay' => __('Select an available day in the calendar to see its times.', 'rrze-rsvp'),
+                'chooseTime' => __('Choose a day and time to see available seats.', 'rrze-rsvp'),
+                'selection' => __('Your selection', 'rrze-rsvp'),
+                'incomplete' => __('Please complete your appointment selection first.', 'rrze-rsvp'),
+            ],
         ]);
     }
 }

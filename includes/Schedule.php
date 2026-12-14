@@ -124,6 +124,12 @@ class Schedule
             ],
         ];
 
+        // Courses have independent expiry and retention rules.
+        $args['meta_query']['course_exclusion'] = [
+            'key' => 'rrze-rsvp-booking-course-date',
+            'compare' => 'NOT EXISTS',
+        ];
+
         $query = new WP_Query($args);
 
         if ($query->have_posts()) {
@@ -162,6 +168,12 @@ class Schedule
                     'compare' => 'IN',
                 ],
             ],
+        ];
+
+        // Courses have independent expiry and retention rules.
+        $args['meta_query']['course_exclusion'] = [
+            'key' => 'rrze-rsvp-booking-course-date',
+            'compare' => 'NOT EXISTS',
         ];
 
         $query = new WP_Query($args);
@@ -206,6 +218,12 @@ class Schedule
             ],
         ];
 
+        // Courses have independent expiry and retention rules.
+        $args['meta_query']['course_exclusion'] = [
+            'key' => 'rrze-rsvp-booking-course-date',
+            'compare' => 'NOT EXISTS',
+        ];
+
         $query = new WP_Query($args);
 
         if ($query->have_posts()) {
@@ -214,8 +232,8 @@ class Schedule
                 $bookingId = get_the_ID();
                 $seatId = get_post_meta($bookingId, 'rrze-rsvp-booking-seat', true);
                 $roomId = get_post_meta($seatId, 'rrze-rsvp-seat-room', true);
-                if (get_post_meta($roomId, 'rrze-rsvp-room-force-to-confirm', true)) {
-                    update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled');
+                if (get_post_meta($roomId, 'rrze-rsvp-room-force-to-confirm', true)
+                    && update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled', 'booked')) {
                     $this->email->doEmail('bookingCancelled', 'customer', $bookingId, 'cancelled', 'notconfirmed');
                     if (CORONA_MODE) {
                         do_action('rrze-rsvp-tracking', get_current_blog_id(), $bookingId);
@@ -248,6 +266,12 @@ class Schedule
                     'compare' => 'IN',
                 ],
             ],
+        ];
+
+        // Courses have independent expiry and retention rules.
+        $args['meta_query']['course_exclusion'] = [
+            'key' => 'rrze-rsvp-booking-course-date',
+            'compare' => 'NOT EXISTS',
         ];
 
         $query = new WP_Query($args);
@@ -286,8 +310,7 @@ class Schedule
                     if (CORONA_MODE) {
                         do_action('rrze-rsvp-tracking', get_current_blog_id(), $bookingId);
                     }
-                } elseif ($checkInRequired) {
-                    update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled');
+                } elseif ($checkInRequired && update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled', 'confirmed')) {
                     $this->email->doEmail('bookingCancelled', 'customer', $bookingId, 'cancelled', 'notcheckedin');
                     if (CORONA_MODE) {
                         do_action('rrze-rsvp-tracking', get_current_blog_id(), $bookingId);
@@ -335,6 +358,12 @@ class Schedule
                     ],
                 ],
             ],
+        ];
+
+        // Courses have independent expiry and retention rules.
+        $args['meta_query']['course_exclusion'] = [
+            'key' => 'rrze-rsvp-booking-course-date',
+            'compare' => 'NOT EXISTS',
         ];
 
         $query = new WP_Query($args);

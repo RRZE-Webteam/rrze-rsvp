@@ -14,6 +14,9 @@ class Actions
 
     protected $options;
 
+    /** @var array<int,array> Manual booking writes awaiting CMB2 metadata persistence. */
+    private array $manualReservations = [];
+
 	public function __construct()
 	{
 		$this->email = new Email;
@@ -22,6 +25,10 @@ class Actions
 		$this->options = (object) $this->settings->getOptions();
 	}
 
+    /**
+     * Register room and booking lifecycle hooks, including the post-save lock release.
+     * @return void
+     */
 	public function onLoaded()
 	{
 		add_action('admin_init', [$this, 'handleActions']);
@@ -38,6 +45,7 @@ class Actions
 		add_action('admin_init', [$this, 'bulkActionsHandlerSubmitted']);
 		add_action('admin_notices', [$this, 'bulkActionsHandlerAdminNotice']);
 		add_action('pre_post_update', [$this, 'preBookingUpdate']);
+        add_action('wp_after_insert_post', [$this, 'finishManualReservation']);
 		// add_action('pre_post_update', [$this, 'preBookingUpdate'], 10, 2);
 		add_action('pre_post_update', [$this, 'prePostUpdate'], 10, 2);
 		add_action('transition_post_status', [$this, 'transitionBookingStatus'], 10, 3);
@@ -45,6 +53,11 @@ class Actions
 		add_action('wp', [$this, 'bookingReply']);
 	}
 
+	/**
+	 * Handle legacy AJAX actions without bypassing course booking rules.
+	 *
+	 * @return void
+	 */
 	public function ajaxBookingAction()
 	{
 		check_ajax_referer('rrze-rsvp-booking-action');
@@ -73,6 +86,10 @@ class Actions
 			], 403);
 		}
 
+		if (Functions::isCourseBooking($bookingId)) {
+			wp_send_json(['result' => false, 'message' => __('Use the course booking actions for this booking.', 'rrze-rsvp')], 400);
+		}
+
 		$booking = Functions::getBooking($bookingId);
 		if (!$booking) {
 			wp_send_json([
@@ -83,13 +100,7 @@ class Actions
 
 		$status = get_post_meta($bookingId, 'rrze-rsvp-booking-status', true);
 
-		if (in_array($status, ['booked', 'customer-confirmed'], true) && $action === 'confirm') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'confirmed');
-			$this->email->doEmail('adminConfirmed', 'customer', $bookingId);
-		} elseif (Functions::canCancelBookingStatus($status) && $action === 'cancel') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled');
-			$this->email->doEmail('bookingCancelled', 'customer', $bookingId, 'cancelled');
-		} else {
+		if (!$this->applyAdminBookingAction($bookingId, $status, $action)) {
 			wp_send_json([
 				'result' => false,
 				'message' => __('Action not available', 'rrze-rsvp'),
@@ -103,6 +114,38 @@ class Actions
 		wp_send_json(['result' => true]);
 	}
 
+	/**
+	 * Notify only the request that changed the expected room booking status.
+	 *
+	 * @param int $bookingId Room booking ID.
+	 * @param string $status Status read before processing the action.
+	 * @param string $action Administrator confirmation or cancellation.
+	 * @return bool Whether the requested change was saved.
+	 */
+	private function applyAdminBookingAction(int $bookingId, string $status, string $action): bool
+	{
+		if ($action === 'confirm' && in_array($status, ['booked', 'customer-confirmed'], true)) {
+			$next = 'confirmed';
+			$context = 'adminConfirmed';
+		} elseif ($action === 'cancel' && Functions::canCancelBookingStatus($status)) {
+			$next = 'cancelled';
+			$context = 'bookingCancelled';
+		} else {
+			return false;
+		}
+
+		if (!update_post_meta($bookingId, 'rrze-rsvp-booking-status', $next, $status)) {
+			return false;
+		}
+		$this->email->doEmail($context, 'customer', $bookingId, $next);
+		return true;
+	}
+
+	/**
+	 * Handle legacy room actions and reject course actions on GET requests.
+	 *
+	 * @return void
+	 */
 	public function handleActions()
 	{
 		if (isset($_GET['action']) && isset($_GET['id']) && isset($_REQUEST['_wpnonce']) && wp_verify_nonce($_REQUEST['_wpnonce'], 'status')) {
@@ -119,6 +162,10 @@ class Actions
 				return;
 			}
 
+			if (Functions::isCourseBooking($bookingId)) {
+				wp_die(esc_html__('Use the course booking actions for this booking.', 'rrze-rsvp'), '', ['response' => 400]);
+			}
+
 			$status = get_post_meta($bookingId, 'rrze-rsvp-booking-status', true);
 
 			$booking = Functions::getBooking($bookingId);
@@ -127,31 +174,17 @@ class Actions
 			}
 
 			$bookingMode = get_post_meta($booking['room'], 'rrze-rsvp-room-bookingmode', true);
-			$forceToConfirm = Functions::getBoolValueFromAtt(get_post_meta($booking['room'], 'rrze-rsvp-room-force-to-confirm', true));
 			$autoConfirmation = Functions::getBoolValueFromAtt(get_post_meta($booking['room'], 'rrze-rsvp-room-auto-confirmation', true));
 			$adminConfirmationRequired = $autoConfirmation ? false : true; // Verwirrende Post-Meta-Bezeichnung vereinfacht
 
-			if (in_array($status, ['booked', 'customer-confirmed']) && $action == 'confirm') {
-				update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'confirmed');
-				$bookingConfirmed = true;
-				$this->email->doEmail('adminConfirmed', 'customer', $bookingId);
-			} elseif ($status == 'booked' && $action == 'custom-confirm') {
-				update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'customer-confirmed');
-				$bookingConfirmed = true;
+			if (in_array($action, ['confirm', 'cancel'], true)) {
+				$this->applyAdminBookingAction($bookingId, $status, $action);
+			} elseif ($status == 'booked' && $action == 'custom-confirm'
+				&& update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'customer-confirmed', $status)) {
 				$this->email->doEmail('customerConfirmed', 'customer', $bookingId, 'customer-confirmed');
 				if ($adminConfirmationRequired) {
 					$this->email->doEmail('customerConfirmed', 'admin', $bookingId, 'customer-confirmed');
 				}
-			} elseif (Functions::canCancelBookingStatus($status) && $action == 'cancel') {
-				update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled');
-				$this->email->doEmail('bookingCancelled', 'customer', $bookingId, 'cancelled');
-				// deactivate restore
-				// } elseif ($status == 'cancelled' && $action == 'restore') {
-				//     if ($forceToConfirm) {
-				//         update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'customer-confirmed');
-				//     } else {
-				//         update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'booked');
-				//     }
 			} elseif ((in_array($status, ['checked-out', 'confirmed']) || $bookingMode == 'check-only') && $action == 'checkin') {
 				$now = current_time('timestamp');
 				$offset = 15 * MINUTE_IN_SECONDS;
@@ -188,6 +221,10 @@ class Actions
 	{
 		if ($post->post_type != 'booking' || $post->post_status != 'publish') {
 			return $actions;
+		}
+
+		if (Functions::isCourseBooking((int) $post->ID)) {
+			return [];
 		}
 
 		$actions = [];
@@ -329,6 +366,14 @@ class Actions
 		return $actions;
 	}
 
+	/**
+	 * Apply bulk actions, routing course cancellations through their service.
+	 *
+	 * @param string $redirectTo Destination after the action.
+	 * @param string $doaction Selected bulk action.
+	 * @param array $postIds Selected booking IDs.
+	 * @return string Updated redirect URL.
+	 */
 	public function bookingBulkActionsHandler($redirectTo, $doaction, $postIds)
 	{
 		switch ($doaction) {
@@ -346,6 +391,15 @@ class Actions
 					if (!current_user_can('edit_post', $postId)) {
 						wp_die(__('Sorry, you are not allowed to edit this item.'));
 					}
+					if (Functions::isCourseBooking((int) $postId)) {
+						$result = (new Courses\BookingService())->cancel((int) $postId);
+						if (is_wp_error($result)) {
+							$skipped++;
+						} else {
+							$cancelled++;
+						}
+						continue;
+					}
 					$status = get_post_meta($postId, 'rrze-rsvp-booking-status', true);
 					if (wp_check_post_lock($postId)) {
 						$locked++;
@@ -354,10 +408,8 @@ class Actions
 					}
 					if (
 						!Functions::isBookingArchived($postId)
-						&& Functions::canCancelBookingStatus($status)
+						&& $this->applyAdminBookingAction($postId, $status, 'cancel')
 					) {
-						update_post_meta($postId, 'rrze-rsvp-booking-status', 'cancelled');
-						$this->email->doEmail('bookingCancelled', 'customer', $postId);
 						if (CORONA_MODE) {
 							do_action('rrze-rsvp-tracking', get_current_blog_id(), $postId);
 						}
@@ -637,139 +689,133 @@ class Actions
 		}
 	}
 
+    /**
+     * Validate manual seat reservations before CMB2 writes their metadata.
+     * @param int $postId Booking or other post being saved.
+     * @return void Reject conflicting reservations or protected deletions.
+     */
 	public function preBookingUpdate($postId)
 	{
+		if (Functions::isCourseBooking((int) $postId)) {
+			return;
+		}
+
 		$post = get_post($postId);
 		if ($post->post_type != 'booking') {
 			return;
 		}
 
-		$errorMessage = '';
+        $box = function_exists('cmb2_get_metabox') ? cmb2_get_metabox('rrze-rsvp-booking-details') : null;
+        if ($box && isset($_POST[$box->nonce()]) && wp_verify_nonce($_POST[$box->nonce()], $box->nonce())) {
+            $this->validateManualReservation((int) $postId);
+        }
+        if ($post->post_status === 'publish' && (!empty($_REQUEST['trash']) || !empty($_REQUEST['delete']))
+            && !Functions::canDeleteBooking((int) $postId)) {
+            wp_die(esc_html__('This item cannot be deleted.', 'rrze-rsvp'), esc_html__('Update Error', 'rrze-rsvp'), ['back_link' => true]);
+        }
+    }
 
-		if ($post->post_status != 'publish') {
-			$errorMessage = $this->isSeatAvailable();
-		} else {
-			$trash = isset($_REQUEST['trash']) ? $_REQUEST['trash'] : '';
-			$delete = isset($_REQUEST['delete']) ? $_REQUEST['delete'] : '';
+    /**
+     * Hold the same site/day lock as the public form until CMB2 has persisted all reserving fields.
+     * Existing reservations can keep their original duration after the room policy changes.
+     * @param int $id Edited booking ID.
+     * @return void Report a field conflict before the post is updated.
+     */
+    private function validateManualReservation(int $id): void
+    {
+        $seat = absint($_POST['rrze-rsvp-booking-seat'] ?? 0);
+        $room = (int) get_post_meta($seat, 'rrze-rsvp-seat-room', true);
+        $start = wp_unslash($_POST['rrze-rsvp-booking-start'] ?? []);
+        $end = wp_unslash($_POST['rrze-rsvp-booking-end'] ?? []);
+        $day = $start['date'] ?? '';
+        $time = $start['time'] ?? '';
+        $date = is_string($day) ? \DateTimeImmutable::createFromFormat('!d.m.Y', $day) : false;
+        if (!$date || $date->format('d.m.Y') !== $day || !is_string($time) || !Functions::validateTime($time, 'H:i')
+            || get_post_type($seat) !== 'seat' || get_post_status($seat) !== 'publish' || get_post_status($room) !== 'publish') {
+            wp_die(esc_html__('Invalid or missing booking data.', 'rrze-rsvp'), '', ['back_link' => true]);
+        }
+        $date = $date->format('Y-m-d');
+        $stamp = strtotime("$date $time UTC");
+        $originalEnd = (int) get_post_meta($id, 'rrze-rsvp-booking-end', true);
+        $same = $originalEnd && $seat === (int) get_post_meta($id, 'rrze-rsvp-booking-seat', true)
+            && $stamp === (int) get_post_meta($id, 'rrze-rsvp-booking-start', true)
+            && ($end['date'] ?? '') === $day && ($end['time'] ?? '') === gmdate('H:i', $originalEnd);
+        $oldStatus = get_post_meta($id, 'rrze-rsvp-booking-status', true);
+        $status = sanitize_key($_POST['rrze-rsvp-booking-status'] ?? $oldStatus);
+        $email = Functions::crypt(sanitize_email(wp_unslash($_POST['rrze-rsvp-booking-guest-email'] ?? '')));
+        if ($same && $status === $oldStatus && $email === get_post_meta($id, 'rrze-rsvp-booking-guest-email', true)) {
+            return;
+        }
+        $lock = RoomReservations::lock($date);
+        if (!$lock) {
+            wp_die(esc_html__('The booking could not be saved. Please try again.', 'rrze-rsvp'), '', ['back_link' => true]);
+        }
+        $rule = RoomSlots::rule($room);
+        $reserves = in_array($status, Functions::SEAT_RESERVING_STATUSES, true);
+        $retain = $same && in_array($oldStatus, Functions::SEAT_RESERVING_STATUSES, true);
+        $valid = $rule || empty($_POST['rsvp_duration']);
+        if ($retain || ($same && !$reserves)) {
+            $until = gmdate('H:i', $originalEnd);
+        } else {
+            $duration = $rule ? RoomSlots::minutes($_POST['rsvp_duration'] ?? '') : null;
+            $choices = RoomSlots::available($room, $date, $date, !$rule, $duration, exclude: $id, onlyStart: $time);
+            $until = RoomSlots::end($choices['slots'][$date] ?? [], $time, $seat);
+            if ($rule) {
+                $days = max(0, (int) get_post_meta($room, 'rrze-rsvp-room-days-in-advance', true));
+                $valid = $date <= current_datetime()->modify('+' . $days . ' days')->format('Y-m-d');
+            }
+        }
+        if (!$until || !$valid || ($reserves && RoomReservations::guestBusy($email, $stamp, strtotime("$date $until UTC"), $id))) {
+            RoomReservations::unlock($lock);
+            wp_die(esc_html__('The selected reservation is unavailable.', 'rrze-rsvp'), '', ['back_link' => true]);
+        }
+        $_POST['rrze-rsvp-booking-end'] = ['date' => $day, 'time' => $until];
+        $this->manualReservations[$id] = ['lock' => $lock, 'flexible' => (bool) $rule, 'changed' => !$same];
+    }
 
-			//$requestStatus = isset($_REQUEST['rrze-rsvp-booking-status']) ? $_REQUEST['rrze-rsvp-booking-status'] : '';
-			$requestSeat = isset($_REQUEST['rrze-rsvp-booking-seat']) ? $_REQUEST['rrze-rsvp-booking-seat'] : '';
-
-			//$status = get_post_meta($postId, 'rrze-rsvp-booking-status', true);
-			$seat = get_post_meta($postId, 'rrze-rsvp-booking-seat', true);
-
-			$isArchive = Functions::isBookingArchived($postId);
-			$canDelete = Functions::canDeleteBooking($postId);
-
-			if ($trash || $delete) {
-                if (!$canDelete) {
-                    $errorMessage = __('This item cannot be deleted.', 'rrze-rsvp');
+    /**
+     * Release the writer after all save_post handlers have persisted booking metadata.
+     * Notify the calendar only if the submitted change actually reached storage.
+     * @param int $id Saved post ID.
+     * @return void Record the policy used to protect this booking's actual times.
+     */
+    public function finishManualReservation(int $id): void
+    {
+        if (!isset($this->manualReservations[$id])) {
+            return;
+        }
+        $write = $this->manualReservations[$id];
+        unset($this->manualReservations[$id]);
+        try {
+            if ($write['changed']) {
+                if ($write['flexible']) {
+                    update_post_meta($id, 'rrze-rsvp-booking-flexible', 1);
+                } else {
+                    delete_post_meta($id, 'rrze-rsvp-booking-flexible');
                 }
             }
-//			} elseif (
-//				$isArchive
-//				|| ($requestSeat != $seat)
-//			) {
-//				$errorMessage = __('This item cannot be updated.', 'rrze-rsvp');
-//			}
-		}
+            $status = get_post_meta($id, 'rrze-rsvp-booking-status', true);
+        } finally {
+            RoomReservations::unlock($write['lock']);
+        }
+        if (!isset($write['previousStatus']) || $status === $write['previousStatus']) {
+            return;
+        }
+        if ($status === 'confirmed' || ($status === 'cancelled' && $write['previousStatus'] !== '')) {
+            $context = $status === 'confirmed' ? 'adminConfirmed' : 'bookingCancelled';
+            $this->email->doEmail($context, 'customer', $id, $status, sendPrimary: false);
+        }
+        if (CORONA_MODE && in_array($status, ['checked-in', 'checked-out'], true)) {
+            do_action('rrze-rsvp-tracking', get_current_blog_id(), $id);
+        }
+    }
 
-		if ($errorMessage) {
-			wp_die(
-				$errorMessage,
-				__('Update Error', 'rrze-rsvp'),
-				['back_link' => true]
-			);
-		}
-	}
-
-	// public function preBookingUpdate($post_id, $post_data) {
-	// 	if ($post_data['post_type'] != 'booking') {
-	// 		return;
-	// 	}
-
-	// 	$errorMessage = $this->isSeatAvailable();
-
-	// 	if (!$errorMessage) {
-	// 		$trash = isset($_REQUEST['trash']) ? $_REQUEST['trash'] : '';
-	// 		$delete = isset($_REQUEST['delete']) ? $_REQUEST['delete'] : '';
-
-	// 		//$requestStatus = isset($_REQUEST['rrze-rsvp-booking-status']) ? $_REQUEST['rrze-rsvp-booking-status'] : '';
-	// 		$requestSeat = isset($_REQUEST['rrze-rsvp-booking-seat']) ? $_REQUEST['rrze-rsvp-booking-seat'] : '';
-
-	// 		//$status = get_post_meta($postId, 'rrze-rsvp-booking-status', true);
-	// 		$seat = get_post_meta($post_id, 'rrze-rsvp-booking-seat', true);
-
-	// 		$isArchive = Functions::isBookingArchived($post_id);
-	// 		$canDelete = Functions::canDeleteBooking($post_id);
-
-	// 		if ($trash || $delete) {
-	// 			if (!$canDelete) {
-	// 				$errorMessage = __('This item cannot be deleted.', 'rrze-rsvp');
-	// 			}
-	// 		} elseif ( $isArchive  || ($requestSeat != $seat) ) {
-	// 			$errorMessage = __('This item cannot be updated.', 'rrze-rsvp');
-	// 		}			
-	// 	}
-
-	// 	if ($errorMessage) {
-	// 		wp_die(
-	// 			$errorMessage,
-	// 			__('Update Error', 'rrze-rsvp'),
-	// 			['back_link' => true]
-	// 		);
-	// 	}
-	// }
-
-	protected function isSeatAvailable()
-	{
-		$errorMessage = '';
-		$seatId = isset($_REQUEST['rrze-rsvp-booking-seat']) ? $_REQUEST['rrze-rsvp-booking-seat'] : '';
-		$bookingStart = isset($_REQUEST['rrze-rsvp-booking-start']) ? $_REQUEST['rrze-rsvp-booking-start'] : '';
-		$bookingStart = is_array($bookingStart) ? $bookingStart['date'] . ' ' . $bookingStart['time'] : '';
-		$bookingEnd = isset($_REQUEST['rrze-rsvp-booking-end']) ? $_REQUEST['rrze-rsvp-booking-end'] : '';
-		$bookingEnd = is_array($bookingEnd) ? $bookingEnd['date'] . ' ' . $bookingEnd['time'] : '';
-
-		$args = [
-			'fields' => 'ids',
-			'post_type' => 'booking',
-			'post_status' => 'publish',
-			'nopaging' => true,
-			'meta_query' => [
-				[
-					'key' => 'rrze-rsvp-booking-seat',
-					'value' => $seatId,
-				],
-				[
-					'key' => 'rrze-rsvp-booking-status',
-					'value' => ['booked', 'confirmed', 'checked-in'],
-					'compare' => 'IN'
-				],
-				[
-					'key' => 'rrze-rsvp-booking-start',
-					'value' => [strtotime($bookingStart), strtotime($bookingEnd)],
-					'compare' => 'BETWEEN',
-					'type' => 'numeric'
-				],
-			],
-		];
-		$query = new \WP_Query($args);
-
-		if ($query->have_posts()) {
-			$errorMessage = __('Seat unavailable.', 'rrze-rsvp');
-			wp_reset_postdata();
-		}
-
-		return $errorMessage;
-	}
-
-
-	/*
-	*  prePostUpdate() prevents a seat or a room if it is used in a booking
-	* 		a) to be deleted 
-	* 		b) to be set to draft, private or future (= scheduled to be published in a future date)
-	* 		c) to be password protected 
-    */
+    /**
+     * Protect room schedules and resources used in reservations while validating room duration settings.
+     * @param int $post_id Room or seat ID.
+     * @param array $post_data Proposed WordPress post fields.
+     * @return void Reject updates that would invalidate protected bookings.
+     */
 	public function prePostUpdate($post_id, $post_data)
 	{
 		global $wpdb;
@@ -799,6 +845,12 @@ class Actions
 		}
 
 		if ($post_data['post_type'] == 'room') {
+            if (isset($_POST[RoomSlots::ENABLED]) && ($_POST['rrze-rsvp-room-bookingmode'] ?? '') !== 'check-only') {
+                $errors = RoomSlots::errors(wp_unslash($_POST));
+                if ($errors) {
+                    wp_die(esc_html(implode(' ', array_unique($errors))), esc_html__('Flexible booking duration', 'rrze-rsvp'), ['back_link' => true]);
+                }
+            }
 			$oldTimeslots = get_post_meta($post_id, 'rrze-rsvp-room-timeslots', true);
 			$newTimeslots = isset($_POST['rrze-rsvp-room-timeslots']) && is_array($_POST['rrze-rsvp-room-timeslots'])
 				? wp_unslash($_POST['rrze-rsvp-room-timeslots'])
@@ -872,55 +924,25 @@ class Actions
 		}
 	}
 
+	/**
+	 * Capture the persisted status of a validated manual edit before CMB2 writes.
+	 * WordPress transitions the post before the booking status metadata is saved.
+	 *
+	 * @param string $newStatus New WordPress post status.
+	 * @param string $oldStatus Previous WordPress post status.
+	 * @param \WP_Post $post Updated post.
+	 * @return void
+	 */
 	public function transitionBookingStatus($newStatus, $oldStatus, $post)
 	{
-		if ($post->post_type != 'booking') {
+		$bookingId = (int) $post->ID;
+		if (!isset($this->manualReservations[$bookingId]) || $post->post_type !== 'booking'
+			|| $newStatus !== 'publish' || Functions::isCourseBooking($bookingId)) {
 			return;
 		}
-
-		if ('publish' != $newStatus || 'publish' != $oldStatus) {
-			return;
-		}
-
-		if (!isset($_POST['rrze-rsvp-booking-status'])) {
-			return;
-		}
-
-		$bookingId = $post->ID;
-		$booking = Functions::getBooking($bookingId);
-
-		$bookingStatus = sanitize_text_field($_POST['rrze-rsvp-booking-status']);
-
-		$bookingBooked = ($bookingStatus == 'booked');
-		$bookingConfirmed = ($bookingStatus == 'confirmed');
-		$bookingCancelled = ($bookingStatus == 'cancelled');
-		$bookingCheckedIn = ($bookingStatus == 'checked-in');
-		$bookingCheckedOut = ($bookingStatus == 'checked-out');
-
-		$bookingMode = get_post_meta($booking['room'], 'rrze-rsvp-room-bookingmode', true);
-		$forceToConfirm = get_post_meta($booking['room'], 'rrze-rsvp-room-force-to-confirm', true);
-
-		if (($bookingBooked || $bookingCancelled) && $bookingStatus == 'confirmed') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'confirmed');
-			if ($forceToConfirm) {
-				update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'booked');
-				$this->email->doEmail('adminConfirmed', 'customer', $bookingId);
-			} else {
-				$this->email->doEmail('adminConfirmed', 'customer', $bookingId);
-			}
-		} elseif (($bookingBooked || $bookingConfirmed) && $bookingStatus == 'cancelled') {
-			$this->email->doEmail('bookingCancelled', 'customer', $bookingId);
-		} elseif ($bookingCheckedIn) {
-			//
-		} elseif ($bookingCheckedOut) {
-			//
-		} else {
-			return;
-		}
-
-		if (CORONA_MODE) {
-			do_action('rrze-rsvp-tracking', get_current_blog_id(), $bookingId);
-		}
+		$this->manualReservations[$bookingId]['previousStatus'] = $oldStatus === 'publish'
+			? get_post_meta($bookingId, 'rrze-rsvp-booking-status', true)
+			: '';
 	}
 
 
@@ -954,6 +976,11 @@ class Actions
 	}
 
 
+	/**
+	 * Process legacy reply links, excluding the separate course token flow.
+	 *
+	 * @return void
+	 */
 	public function bookingReply()
 	{
 		global $post;
@@ -967,6 +994,10 @@ class Actions
 
 		if (!$hash || !$bookingId || !$action) {
 			return;
+		}
+
+		if (Functions::isCourseBooking((int) $bookingId)) {
+			wp_die(esc_html__('Use the link in your course booking email.', 'rrze-rsvp'), '', ['response' => 403]);
 		}
 
 		wp_enqueue_style(
@@ -1002,6 +1033,14 @@ class Actions
 		}
 	}
 
+	/**
+	 * Apply an administrator's emailed action and render its result.
+	 *
+	 * @param int $bookingId Room booking ID.
+	 * @param array $booking Booking read before the action.
+	 * @param string $action Requested action.
+	 * @return void
+	 */
 	protected function bookingReplyAdmin(int $bookingId, array $booking, string $action)
 	{
 		$bookingBooked = ($booking['status'] == 'booked');
@@ -1015,22 +1054,19 @@ class Actions
 		$autoConfirmation = Functions::getBoolValueFromAtt(get_post_meta($booking['room'], 'rrze-rsvp-room-auto-confirmation', true));
 		$adminConfirmationRequired = $autoConfirmation ? false : true; // Verwirrende Post-Meta-Bezeichnung vereinfacht
 
-		if (($bookingBooked || $bookingCustomerConfirmed) && $action == 'confirm') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'confirmed');
-			$bookingConfirmed = true;
-			$this->email->doEmail('adminConfirmed', 'customer', $bookingId);
-		} elseif ($bookingBooked && $action == 'custom-confirm') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'customer-confirmed');
+		if (in_array($action, ['confirm', 'cancel'], true)) {
+			$alreadyDone = !$this->applyAdminBookingAction($bookingId, $booking['status'], $action);
+			if (!$alreadyDone) {
+				$bookingConfirmed = $action === 'confirm';
+				$bookingCancelled = $action === 'cancel';
+			}
+		} elseif ($bookingBooked && $action == 'custom-confirm'
+			&& update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'customer-confirmed', $booking['status'])) {
 			$bookingConfirmed = true;
 			$this->email->doEmail('customerConfirmed', 'customer', $bookingId, 'customer-confirmed');
 			if ($adminConfirmationRequired) {
 				$this->email->doEmail('customerConfirmed', 'admin', $bookingId, 'customer-confirmed');
 			}
-		} elseif (Functions::canCancelBookingStatus($booking['status']) && $action == 'cancel') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled');
-			$bookingConfirmed = false;
-			$bookingCancelled = true;
-			$this->email->doEmail('bookingCancelled', 'customer', $bookingId, 'cancelled');
 		} elseif (($bookingBooked || $bookingCustomerConfirmed || $bookingConfirmed || $bookingCheckedOut) && $action == 'checkin') {
 			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'checked-in');
 			$bookingCheckedIn = true;
@@ -1091,6 +1127,14 @@ class Actions
 		}
 	}
 
+	/**
+	 * Apply a participant's emailed action and render its result.
+	 *
+	 * @param int $bookingId Room booking ID.
+	 * @param array $booking Booking read before the action.
+	 * @param string $action Requested action.
+	 * @return void
+	 */
 	protected function bookingReplyCustomer(int $bookingId, array $booking, string $action)
 	{
 		$start = $booking['start'];
@@ -1112,19 +1156,18 @@ class Actions
 		$bookingCancelled = ($booking['status'] == 'cancelled');
 
 		if ($bookingBooked && $action == 'confirm') {
-			$this->email->doEmail('customerConfirmed', 'customer', $bookingId);
-			if ($adminConfirmationRequired) {
-				$this->email->doEmail('adminConfirmationRequired', 'admin', $bookingId);
-				update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'customer-confirmed');
-			} else {
-				update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'confirmed');
+			$status = $adminConfirmationRequired ? 'customer-confirmed' : 'confirmed';
+			if (update_post_meta($bookingId, 'rrze-rsvp-booking-status', $status, $booking['status'])) {
+				$this->email->doEmail('customerConfirmed', 'customer', $bookingId, $status);
+				if ($adminConfirmationRequired) {
+					$this->email->doEmail('adminConfirmationRequired', 'admin', $bookingId);
+				}
+				$userConfirmed = true;
 			}
-			$userConfirmed = true;
-		} elseif (!$bookingCancelled && !$bookingCheckedOut && $action == 'maybe-cancel') {
-			update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled');
-			if (Functions::getBoolValueFromAtt($this->options->email_notification_if_cancel) == true) {
-				$this->email->doEmail('bookingCancelled', 'admin', $bookingId);
-			}
+		} elseif (!$bookingCancelled && !$bookingCheckedOut && $action == 'maybe-cancel'
+			&& update_post_meta($bookingId, 'rrze-rsvp-booking-status', 'cancelled', $booking['status'])) {
+			$notifyAdmin = Functions::getBoolValueFromAtt($this->options->email_notification_if_cancel);
+			$this->email->doEmail('bookingCancelled', 'admin', $bookingId, 'cancelled', sendPrimary: $notifyAdmin);
 			$bookingCancelled = true;
 		} elseif (!$bookingCancelled && !$bookingCheckedIn && ($bookingConfirmed || $bookingCheckedOut) && $action == 'checkin') {
 			$offset = 15 * MINUTE_IN_SECONDS;

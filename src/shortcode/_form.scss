@@ -1,7 +1,7 @@
 /*
 RSVP Form Adjustments
 */
-
+@use "mixins";
 
 .rrze-rsvp {
      #content & form,
@@ -75,7 +75,7 @@ RSVP Form Adjustments
     .rsvp-seat-container {
         margin-bottom: 1em;
     }
-    input#rsvp_dsgvo {
+    input[name="rsvp_dsgvo"] {
         display: block;
         float: left;
         margin-right: 10px;
@@ -89,7 +89,7 @@ RSVP Form Adjustments
         hyphens: auto;
     }
     .notice-required {
-	    @include sr-only();
+	    @include mixins.sr-only();
     }
 
     .rrze-2019 & {
