@@ -137,11 +137,9 @@ namespace {
     $oldPath = session_save_path($directory);
     $oldCookies = ini_set('session.use_cookies', '0');
     $oldCacheLimiter = session_cache_limiter('');
-    $id = 'rsvp-test-' . bin2hex(random_bytes(8));
     $failure = null;
 
     try {
-        session_id($id);
         unset($_SESSION);
         $_GET = [];
         $_POST = ['username' => 'participant', 'password' => 'synthetic-password'];
@@ -157,6 +155,9 @@ namespace {
         sessionTestAssert($ldap->isAuthenticated(), 'Successful LDAP bind must authenticate in this request.');
         sessionTestAssert(session_status() === PHP_SESSION_NONE, 'Login must close the session it opened.');
         sessionTestAssert(SessionTestDirectory::$binds === [['participant@example.invalid', 'synthetic-password']], 'The fixture must exercise the production bind path.');
+        // Strict mode rejects an uninitialized, caller-chosen session ID.
+        $id = session_id();
+        sessionTestAssert(is_string($id) && $id !== '', 'Use the actual PHP session ID across the redirect.');
         $persisted = reopenSession($id);
         sessionTestAssert(($persisted['ldap_uid'] ?? '') === 'participant', 'The login UID must survive the redirect boundary.');
         sessionTestAssert(($persisted['ldap_mail'] ?? '') === 'participant@example.invalid', 'The login email must survive the redirect boundary.');

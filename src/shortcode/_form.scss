@@ -1,7 +1,7 @@
 /*
 RSVP Form Adjustments
 */
-
+@use "mixins";
 
 .rrze-rsvp {
      #content & form,
@@ -89,7 +89,7 @@ RSVP Form Adjustments
         hyphens: auto;
     }
     .notice-required {
-	    @include sr-only();
+	    @include mixins.sr-only();
     }
 
     .rrze-2019 & {

@@ -81,15 +81,19 @@ class Repository
      * Read course information and normalized settings.
      *
      * @param int $id Course ID.
-     * @return array|WP_Error Course DTO or not-found error.
+     * @return array|WP_Error Course DTO or a lookup or storage error.
      */
     public function getCourse(int $id)
     {
         $post = $this->post($id);
-        if (!$post || $post['post_type'] !== Model::COURSE_TYPE) {
+        if (!$this->lastReadFailed && (!$post || $post['post_type'] !== Model::COURSE_TYPE)) {
             return new WP_Error('course_not_found', __('Course not found.', 'rrze-rsvp'), ['status' => 404]);
         }
-        $settings = array_merge(Model::defaults(), (array) $this->meta($id, Model::COURSE_SETTINGS_META, []));
+        $stored = $post ? $this->meta($id, Model::COURSE_SETTINGS_META, []) : null;
+        if ($this->lastReadFailed) {
+            return new WP_Error('course_storage_error', __('Availability could not be read. Please try again.', 'rrze-rsvp'), ['status' => 503]);
+        }
+        $settings = array_merge(Model::defaults(), (array) $stored);
         $settings['auto_confirm'] = (bool) $settings['auto_confirm'];
         $settings['retention_days'] = max(1, (int) $settings['retention_days']);
         return ['id' => $id, 'title' => $post['post_title'], 'description' => $post['post_content'],
@@ -108,12 +112,24 @@ class Repository
     {
         $post = $this->post($id);
         $data = $this->meta($id, Model::OCCURRENCE_META, []);
+        return $this->occurrenceFromRow($post, $data);
+    }
+
+    /**
+     * Normalize dates from either a single read or the course-wide query.
+     *
+     * @param array|null $post Post identity and publication fields.
+     * @param mixed $data Stored occurrence fields.
+     * @return array|WP_Error Occurrence DTO or missing date.
+     */
+    private function occurrenceFromRow(?array $post, $data)
+    {
         if (!$post || $post['post_type'] !== Model::DATE_TYPE || !is_array($data) || empty($data['start'])) {
             return new WP_Error('course_date_not_found', __('Course date not found.', 'rrze-rsvp'), ['status' => 404]);
         }
         return array_merge(['start' => 0, 'end' => 0, 'room_id' => 0, 'location' => '', 'capacity' => 20,
             'registration_start' => 0, 'registration_end' => 0, 'state' => 'open'], $data,
-            ['id' => $id, 'course_id' => (int) $post['post_parent'], 'post_status' => $post['post_status']]);
+            ['id' => (int) $post['ID'], 'course_id' => (int) $post['post_parent'], 'post_status' => $post['post_status']]);
     }
 
     /**
@@ -126,20 +142,76 @@ class Repository
     public function getOccurrences(int $courseId, bool $futureOnly = false): array
     {
         global $wpdb;
-        $ids = $wpdb->get_col($wpdb->prepare(
-            "SELECT ID FROM {$wpdb->posts} WHERE post_type = %s AND post_parent = %d AND post_status <> 'trash'", Model::DATE_TYPE, $courseId
-        ));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT p.ID, p.post_type, p.post_parent, p.post_status,
+                (SELECT m.meta_value FROM {$wpdb->postmeta} m
+                    WHERE m.post_id = p.ID AND m.meta_key = %s ORDER BY m.meta_id LIMIT 1) AS occurrence_data
+             FROM {$wpdb->posts} p WHERE p.post_type = %s AND p.post_parent = %d AND p.post_status <> 'trash'",
+            Model::OCCURRENCE_META, Model::DATE_TYPE, $courseId
+        ), ARRAY_A);
         if (!$this->checkRead()) {
             return [];
         }
         $result = [];
-        foreach ($ids as $id) {
-            $date = $this->getOccurrence((int) $id);
+        foreach ($rows as $row) {
+            $date = $this->occurrenceFromRow($row, maybe_unserialize($row['occurrence_data']));
             if (!is_wp_error($date) && (!$futureOnly || $date['end'] > time())) {
                 $result[] = $date;
             }
         }
         usort($result, [self::class, 'compareOccurrences']);
+        return $result;
+    }
+
+    /**
+     * Read capacity inputs for all requested dates in one query, without guest fields.
+     * Only unverified holds need their expiry from the serialized booking snapshot.
+     *
+     * @param int[] $occurrenceIds Date IDs.
+     * @return array<int,array<int,array>> Status and expiry by date and booking ID.
+     * @throws RuntimeException If a booking's capacity cannot be determined.
+     */
+    public function capacityStates(array $occurrenceIds): array
+    {
+        global $wpdb;
+        if (!$occurrenceIds) {
+            return [];
+        }
+        $placeholders = implode(', ', array_fill(0, count($occurrenceIds), '%s'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT p.ID, link.meta_value AS occurrence_id, state.meta_value AS booking_status,
+                    hold.meta_value AS hold_data
+             FROM {$wpdb->posts} p
+             INNER JOIN {$wpdb->postmeta} link ON link.post_id = p.ID AND link.meta_key = %s
+             LEFT JOIN {$wpdb->postmeta} state ON state.post_id = p.ID AND state.meta_key = %s
+             LEFT JOIN {$wpdb->postmeta} hold ON hold.post_id = p.ID AND hold.meta_key = %s AND state.meta_value = 'booked'
+             WHERE p.post_type = 'booking' AND p.post_status = 'publish' AND link.meta_value IN ($placeholders)
+             ORDER BY state.meta_id, hold.meta_id",
+            array_merge([Model::BOOKING_DATE_META, Model::STATUS_META, Model::BOOKING_DATA_META], $occurrenceIds)
+        ), ARRAY_A);
+        if (!$this->checkRead()) {
+            throw new RuntimeException('Could not read course capacity.');
+        }
+        $result = [];
+        foreach ($rows as $row) {
+            $dateId = (int) $row['occurrence_id'];
+            $id = (int) $row['ID'];
+            if (isset($result[$dateId][$id])) {
+                continue;
+            }
+            $status = $row['booking_status'];
+            $expires = 0;
+            if ($status === 'booked') {
+                $data = maybe_unserialize($row['hold_data']);
+                if (!is_array($data) || !is_numeric($data['expires_at'] ?? null)) {
+                    throw new RuntimeException('Missing verification deadline.');
+                }
+                $expires = (int) $data['expires_at'];
+            } elseif (!in_array($status, ['confirmed', 'customer-confirmed', 'cancelled'], true)) {
+                throw new RuntimeException('Missing course booking status.');
+            }
+            $result[$dateId][$id] = ['status' => $status, 'expires_at' => $expires];
+        }
         return $result;
     }
 

@@ -112,7 +112,7 @@ final class RoomReservations
      * @param int $start Inclusive start.
      * @param int $end Exclusive end.
      * @param int $exclude Current booking.
-     * @return bool Whether this person has a concurrent reservation.
+     * @return bool Whether this person has a concurrent room reservation.
      */
     public static function guestBusy(string $email, int $start, int $end, int $exclude = 0): bool
     {
@@ -120,6 +120,8 @@ final class RoomReservations
             'post_type' => 'booking', 'post_status' => 'publish', 'fields' => 'ids', 'numberposts' => 1,
             'cache_results' => false, 'post__not_in' => $exclude ? [$exclude] : [],
             'meta_query' => [
+                // Courses use UTC instants, while room conflicts compare local wall-clock times.
+                ['key' => 'rrze-rsvp-booking-course-date', 'compare' => 'NOT EXISTS'],
                 ['key' => 'rrze-rsvp-booking-guest-email', 'value' => $email],
                 ['key' => 'rrze-rsvp-booking-status', 'value' => Functions::SEAT_RESERVING_STATUSES, 'compare' => 'IN'],
                 ...RoomSlots::overlap($start, $end),

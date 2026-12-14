@@ -12,6 +12,7 @@ require_once dirname(__DIR__) . '/rrze-rsvp.php';
 \RRZE\RSVP\plugin()->loaded();
 
 use RRZE\RSVP\Actions;
+use RRZE\RSVP\Courses\Admin;
 use RRZE\RSVP\Courses\BookingService;
 use RRZE\RSVP\Courses\Guards;
 use RRZE\RSVP\Courses\Model;
@@ -95,9 +96,119 @@ function courseIntegrationTwelveHourFormat(): string
     return 'g:i a';
 }
 
+/**
+ * Simulate a storage failure for the settings write only.
+ *
+ * @param mixed $check Existing metadata filter result.
+ * @param int $id Course ID.
+ * @param string $key Requested metadata field.
+ * @return mixed False for the course settings, otherwise the existing result.
+ */
+function courseIntegrationBlockSettings($check, int $id, string $key)
+{
+    return $key === Model::COURSE_SETTINGS_META ? false : $check;
+}
+
+/**
+ * Exercise the real editor filter before WordPress writes publication status.
+ *
+ * @param int $id Disposable course auto-draft.
+ * @param Repository $repository Fresh course reader.
+ * @return void
+ */
+function courseIntegrationPublish(int $id, Repository $repository): void
+{
+    $previous = $_POST;
+    $admin = new Admin();
+    add_filter('wp_insert_post_data', [$admin, 'saveSettings'], 20, 2);
+    $key = 'rsvp_course_admin_' . get_current_user_id() . '_' . $id;
+    try {
+        $publish = ['ID' => $id, 'post_status' => 'publish'];
+        $_POST = ['post_ID' => $id, 'action' => 'editpost'];
+        wp_update_post($publish, true);
+        courseIntegrationAssert(get_post_status($id) === 'draft', 'A truncated editor request must not publish without rules.');
+        $_POST['rsvp_course_settings_nonce'] = wp_create_nonce('rrze_rsvp_course_settings_' . $id);
+        $_POST['rsvp_course_settings'] = ['access' => 'sso', 'allowed_email_domains' => '*.invalid', 'retention_days' => '30'];
+        wp_update_post($publish, true);
+        courseIntegrationAssert(get_post_status($id) === 'draft' && get_transient($key)['settings']['allowed_email_domains'] === '*.invalid',
+            'Rejected rules must keep the course in draft and preserve the rejected input.');
+        $_POST['rsvp_course_settings']['allowed_email_domains'] = 'example.test';
+        add_filter('update_post_metadata', 'courseIntegrationBlockSettings', 20, 3);
+        wp_update_post($publish, true);
+        remove_filter('update_post_metadata', 'courseIntegrationBlockSettings', 20);
+        courseIntegrationAssert(get_post_status($id) === 'draft' && !$repository->meta($id, Model::COURSE_SETTINGS_META),
+            'A failed settings transaction must prevent publication.');
+        wp_update_post($publish + ['post_password' => 'fixture-only'], true);
+        $saved = courseIntegrationResult($repository->getCourse($id));
+        courseIntegrationAssert($saved['post_status'] === 'publish' && $saved['settings']['access'] === 'sso'
+            && $saved['settings']['allowed_email_domains'] === ['example.test'], 'Valid settings must allow publication.');
+        $_POST['rsvp_course_settings']['retention_days'] = '0';
+        wp_update_post($publish + ['post_password' => ''], true);
+        $rejected = courseIntegrationResult($repository->getCourse($id));
+        courseIntegrationAssert($rejected['post_status'] === 'publish' && !$rejected['is_public'] && $rejected['settings'] === $saved['settings'],
+            'Rejecting an edit must preserve the prior publication, password and registration rules.');
+    } finally {
+        $_POST = $previous;
+        remove_filter('update_post_metadata', 'courseIntegrationBlockSettings', 20);
+        remove_filter('wp_insert_post_data', [$admin, 'saveSettings'], 20);
+        delete_transient($key);
+    }
+}
+
+/**
+ * Simulate the core cron context for one fixture without running site-wide jobs.
+ *
+ * @param int $id Disposable post.
+ * @param string $hook Core cleanup job.
+ * @return bool Whether WordPress removed the post.
+ */
+function courseIntegrationCronDelete(int $id, string $hook): bool
+{
+    global $wp_current_filter;
+    $userId = get_current_user_id();
+    wp_set_current_user(0);
+    add_filter('wp_doing_cron', '__return_true');
+    $wp_current_filter[] = $hook;
+    try {
+        return (bool) wp_delete_post($id, true);
+    } finally {
+        array_pop($wp_current_filter);
+        remove_filter('wp_doing_cron', '__return_true');
+        wp_set_current_user($userId);
+    }
+}
+
 try {
+    global $wpdb;
     $service = new BookingService();
     $repository = new Repository();
+    $autoDraft = wp_insert_post(['post_type' => Model::COURSE_TYPE, 'post_status' => 'auto-draft',
+        'post_title' => '[RSVP INTEGRATION TEST] auto-draft'], true);
+    courseIntegrationAssert(!is_wp_error($autoDraft) && $autoDraft > 0, 'Auto-draft fixture failed.');
+    $courseIntegrationIds[] = $autoDraft;
+    courseIntegrationAssert(!courseIntegrationCronDelete($autoDraft, 'wp_scheduled_auto_draft_delete'), 'Fresh auto-draft was purged.');
+    $wpdb->update($wpdb->posts, ['post_date' => gmdate('Y-m-d H:i:s', time() - 9 * DAY_IN_SECONDS)], ['ID' => $autoDraft]);
+    clean_post_cache($autoDraft);
+    courseIntegrationAssert(!courseIntegrationCronDelete($autoDraft, 'wp_scheduled_delete')
+        && courseIntegrationCronDelete($autoDraft, 'wp_scheduled_auto_draft_delete') && !$repository->post($autoDraft),
+        'Only the auto-draft job may purge an expired auto-draft.');
+    $editorId = wp_insert_post(['post_type' => Model::COURSE_TYPE, 'post_status' => 'auto-draft',
+        'post_title' => '[RSVP INTEGRATION TEST] editor'], true);
+    courseIntegrationAssert(!is_wp_error($editorId) && $editorId > 0, 'Editor fixture failed.');
+    $courseIntegrationIds[] = $editorId;
+    courseIntegrationPublish($editorId, $repository);
+    courseIntegrationAssert(!courseIntegrationCronDelete($editorId, 'wp_scheduled_delete'), 'Cron must protect live courses.');
+    $oldTrash = time() - (EMPTY_TRASH_DAYS + 1) * DAY_IN_SECONDS;
+    if (EMPTY_TRASH_DAYS) {
+        courseIntegrationAssert(wp_trash_post($editorId) && !courseIntegrationCronDelete($editorId, 'wp_scheduled_delete'),
+            'Cron must protect recently trashed courses.');
+        update_post_meta($editorId, '_wp_trash_meta_time', $oldTrash);
+        wp_set_current_user(0);
+        courseIntegrationAssert(!wp_delete_post($editorId, true), 'Outside cron, deletion still requires permission.');
+        wp_set_current_user(1);
+        courseIntegrationAssert(courseIntegrationCronDelete($editorId, 'wp_scheduled_delete') && !$repository->post($editorId),
+            'Scheduled cleanup must remove an expired, empty course from trash.');
+    }
     $courseId = wp_insert_post([
         'post_type' => Model::COURSE_TYPE,
         'post_status' => 'publish',
@@ -126,7 +237,6 @@ try {
     courseIntegrationAssert(update_post_meta($id, Model::STATUS_META, 'confirmed') === false, 'Direct status write escaped guard.');
     courseIntegrationAssert(update_post_meta($id, Model::BOOKING_DATE_META, 0) === false, 'Relationship removal escaped guard.');
     courseIntegrationAssert(delete_post_meta($id, Model::BOOKING_DATA_META) === false, 'Snapshot deletion escaped guard.');
-    global $wpdb;
     $statusMetaId = (int) $wpdb->get_var($wpdb->prepare("SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s", $id, Model::STATUS_META));
     $dateMetaId = (int) $wpdb->get_var($wpdb->prepare("SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s", $id, Model::BOOKING_DATE_META));
     courseIntegrationAssert(!update_metadata_by_mid('post', $statusMetaId, 'confirmed'), 'Custom-field status update escaped guard.');
@@ -136,6 +246,17 @@ try {
     courseIntegrationAssert(is_wp_error(wp_update_post(['ID' => $id, 'post_status' => 'trash'], true)), 'Native post update escaped guard.');
     courseIntegrationAssert(!wp_delete_post($id, true) && !wp_trash_post($id), 'Native delete/trash escaped guard.');
     courseIntegrationAssert(!wp_delete_post($courseId, true) && !wp_trash_post($date['id']), 'Referenced course/date was removed.');
+    foreach ([$courseId, $date['id']] as $retainedId) {
+        // Simulate historical trash that predates the deletion guard.
+        $wpdb->update($wpdb->posts, ['post_status' => 'trash'], ['ID' => $retainedId]);
+        update_post_meta($retainedId, '_wp_trash_meta_time', $oldTrash);
+        clean_post_cache($retainedId);
+        courseIntegrationAssert(!courseIntegrationCronDelete($retainedId, 'wp_scheduled_delete') && $repository->post($retainedId),
+            'Even expired trash must be protected while a course or date has retained bookings.');
+        $wpdb->update($wpdb->posts, ['post_status' => 'publish'], ['ID' => $retainedId]);
+        delete_post_meta($retainedId, '_wp_trash_meta_time');
+        clean_post_cache($retainedId);
+    }
     courseIntegrationAssert(is_wp_error(wp_update_post(['ID' => $date['id'], 'post_parent' => 0], true)), 'Native date reparent escaped guard.');
     courseIntegrationAssert($repository->getBooking($id)['status'] === 'customer-confirmed', 'Guards changed the booking.');
 

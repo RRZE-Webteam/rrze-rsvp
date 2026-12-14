@@ -28,6 +28,25 @@ namespace RRZE\RSVP {
          * @return bool Parsed flag.
          */
         public static function getBoolValueFromAtt($value): bool { return $value === 'on'; }
+        /** @return bool Render the secondary language as well. */
+        public static function isLocaleEnglish(): bool { return false; }
+        /**
+         * @param string $status Persisted room booking status.
+         * @return bool Whether a room manager may cancel.
+         */
+        public static function canCancelBookingStatus(string $status): bool {
+            return in_array($status, ['booked', 'customer-confirmed', 'confirmed'], true);
+        }
+        /**
+         * @param int $time Fixture timestamp.
+         * @return string Calendar creation date.
+         */
+        public static function dateFormat(int $time): string { return gmdate('Y-m-d', $time); }
+        /**
+         * @param int $time Fixture timestamp.
+         * @return string Calendar creation time.
+         */
+        public static function timeFormat(int $time): string { return gmdate('H:i', $time); }
         /**
          * @param string $action Action.
          * @param string $key Booking key.
@@ -36,16 +55,14 @@ namespace RRZE\RSVP {
          */
         public static function bookingReplyUrl($action, $key, $id): string { return 'https://example.invalid/' . $action . '?id=' . $id . '&key=' . $key; }
     }
-    /** Calendar boundary; the existing calendar suites cover actual serialization. */
-    class ICS
+    /** Manual reservation lock boundary. */
+    class RoomReservations
     {
         /**
-         * @param array $booking Booking.
-         * @param string $filename File name.
-         * @param string $context Copy context.
-         * @return string Capturable calendar payload.
+         * @param string $lock Synthetic lock name.
+         * @return void
          */
-        public static function generate($booking, $filename, $context = ''): string { return 'calendar:' . $context; }
+        public static function unlock(string $lock): void {}
     }
     /** @return object Template path provider. */
     function plugin(): object { return new class {
@@ -56,6 +73,9 @@ namespace RRZE\RSVP {
 
 namespace {
     define('ABSPATH', __DIR__ . '/fixtures/wordpress/');
+    define('CORONA_MODE', false);
+    define('HOUR_IN_SECONDS', 3600);
+    define('MINUTE_IN_SECONDS', 60);
     $pluginRoot = dirname(__DIR__) . '/';
     /**
      * @param string $text Message.
@@ -149,9 +169,61 @@ namespace {
     function wpautop($text) { return '<p>' . $text . '</p>'; }
     /**
      * @param int $id Post.
-     * @return array Room configuration.
+     * @param string $key Requested field.
+     * @param bool $single Request scalar value.
+     * @return array|string Room configuration or individual fixture field.
      */
-    function get_post_meta($id) { return $GLOBALS['mail_room_meta']; }
+    function get_post_meta($id, $key = '', $single = false) {
+        return match ($key) {
+            '' => $GLOBALS['mail_room_meta'],
+            'rrze-rsvp-booking-status' => RRZE\RSVP\Functions::$booking['status'],
+            'rrze-rsvp-booking-ics-uid' => $GLOBALS['mail_uid'] ?? '',
+            'rrze-rsvp-booking-seat' => '8',
+            'rrze-rsvp-seat-room' => '7',
+            default => $GLOBALS['mail_room_meta'][$key][0] ?? '',
+        };
+    }
+    /**
+     * @param int $id Booking ID.
+     * @param string $key Status or calendar UID field.
+     * @param string $value New value.
+     * @param string $previous Required previous value, as for WordPress metadata updates.
+     * @return bool Whether this request changed the persisted fixture.
+     */
+    function update_post_meta($id, $key, $value, $previous = ''): bool {
+        if ($key === 'rrze-rsvp-booking-ics-uid') {
+            $GLOBALS['mail_uid'] = $value;
+            return true;
+        }
+        if ($key !== 'rrze-rsvp-booking-status' || RRZE\RSVP\Functions::$booking['status'] !== $previous) {
+            return false;
+        }
+        RRZE\RSVP\Functions::$booking['status'] = $value;
+        return true;
+    }
+    /**
+     * @param string $type Time format.
+     * @return int Fixture time after the check-in deadline.
+     */
+    function current_time($type): int { return RRZE\RSVP\Functions::$booking['start'] + 1200; }
+    /**
+     * @param string $hook Hook name.
+     * @param callable $callback Page renderer.
+     * @return void Ignore reply page rendering.
+     */
+    function add_filter($hook, $callback): void {}
+    /** Return the same stale query result on retries to simulate concurrent cron workers. */
+    class WP_Query {
+        private bool $pending = true;
+        /** @return bool Whether the selected booking remains in the loop. */
+        public function have_posts(): bool { return $this->pending; }
+        /** @return void Consume the fixture booking. */
+        public function the_post(): void { $this->pending = false; }
+    }
+    /** @return int Room booking ID. */
+    function get_the_ID(): int { return 42; }
+    /** @return void No global WordPress loop to reset. */
+    function wp_reset_postdata(): void {}
     /**
      * @param string $email Address.
      * @return bool Valid synthetic address.
@@ -182,13 +254,17 @@ namespace {
     require $pluginRoot . 'includes/Mail/RoomMessage.php';
     require $pluginRoot . 'includes/Parser.php';
     require $pluginRoot . 'includes/Template.php';
+    require $pluginRoot . 'includes/ICS.php';
     require $pluginRoot . 'includes/Email.php';
+    require $pluginRoot . 'includes/Actions.php';
+    require $pluginRoot . 'includes/Schedule.php';
     require $pluginRoot . 'includes/Courses/Calendar.php';
     require $pluginRoot . 'includes/Courses/Notifications.php';
     require __DIR__ . '/fixtures/mail-data.php';
 
     use RRZE\RSVP\Mail\EmailLayout;
     use RRZE\RSVP\Mail\RoomMessage;
+    use RRZE\RSVP\Functions;
 
     $html = EmailLayout::wrap('<p>Trusted content</p>', '<Subject>', 'success');
     mailExpect(str_contains($html, 'lang="en-US"') && str_contains($html, '&lt;Subject&gt;') && str_contains($html, '&lt;Example &amp; Site&gt;'), 'Use active locale and escape metadata.');
@@ -242,11 +318,16 @@ namespace {
     class RoomMailCapture extends RRZE\RSVP\Email
     {
         public array $messages = [];
+        private array $attachments = [];
         /** Initialize only the dependencies needed by the dispatcher. */
         public function __construct() {
             $this->template = new RRZE\RSVP\Template();
             $this->isLocaleEnglish = false;
             $this->options = (object) ['email_notification_email' => 'admin@example.invalid'];
+            foreach (['notconfirmed', 'notcheckedin'] as $reason) {
+                $this->options->{'email_cancel_reason_' . $reason} = $reason;
+                $this->options->{'email_cancel_reason_' . $reason . '_en'} = $reason;
+            }
             foreach (['force_to_confirm', 'received', 'confirm', 'cancel'] as $kind) {
                 foreach (['', '_en'] as $language) {
                     $this->options->{'email_' . $kind . '_subject' . $language} = $kind . ' {{room_name}}';
@@ -263,7 +344,7 @@ namespace {
          * @return bool Captured.
          */
         public function send(string $to, string $subject, string $message, string $altMessage = '', string $attachment = ''): bool {
-            $calendar = is_file($attachment) ? file_get_contents($attachment) : '';
+            $calendar = $this->attachments[$attachment] ?? (is_file($attachment) ? file_get_contents($attachment) : '');
             $this->messages[] = compact('to', 'subject', 'message', 'altMessage', 'attachment', 'calendar');
             return true;
         }
@@ -272,9 +353,13 @@ namespace {
          * @param string $content Calendar.
          * @return string Virtual attachment path.
          */
-        protected function tempFile(string $name, string $content) { return $name; }
+        protected function tempFile(string $name, string $content) {
+            $this->attachments[$name] = $content;
+            return $name;
+        }
     }
     RRZE\RSVP\Functions::$booking = [
+        'id' => 42, 'end' => 1794470400, 'booking_date_timestamp' => 1794466000,
         'room' => 7, 'status' => 'confirmed', 'start' => 1794466800, 'date' => '12.11.2026', 'date_en' => 'November 12, 2026',
         'time' => '09:00–10:00', 'time_en' => '9:00–10:00 am', 'room_name' => 'Room & One', 'seat_name' => 'A',
         'room_street' => 'Street & Square 1', 'room_zip' => '91054', 'room_city' => 'Erlangen',
@@ -297,11 +382,106 @@ namespace {
     }
     $GLOBALS['mail_room_meta']['rrze-rsvp-room-send-to-email'] = ['copy@example.invalid'];
     $mail = new RoomMailCapture();
-    $mail->doEmail('adminConfirmed', 'customer', 42);
+    $mail->doEmail('adminConfirmed', 'customer', 42, 'confirmed');
     mailExpect(count($mail->messages) === 2 && $mail->messages[1]['to'] === 'copy@example.invalid' && str_ends_with($mail->messages[1]['attachment'], '-copy.ics'), 'Additional room notification keeps its recipient and ICS copy.');
     mailExpect(!str_contains($mail->messages[1]['message'], 'rrze-email-button-link" href='), 'Additional room notification has no participant action buttons.');
     mailExpect(!str_contains($mail->messages[1]['altMessage'], 'https://example.invalid/checkin')
         && !str_contains($mail->messages[1]['altMessage'], 'https://example.invalid/checkout'), 'The plain room copy follows the same action visibility as HTML.');
+    $mail->doEmail('newBooking', 'admin', 42, 'confirmed');
+    mailExpect(array_column($mail->messages, 'to') === ['guest@example.invalid', 'copy@example.invalid', 'admin@example.invalid'],
+        'The administrative new-booking notice must not duplicate the confirmation copy.');
+
+    foreach ([
+        ['customerConfirmationRequired', 'customer', 'booked'], ['customerConfirmed', 'customer', 'customer-confirmed'],
+        ['adminConfirmationRequired', 'admin', 'customer-confirmed'], ['bookingCheckedIn', 'customer', 'checked-in'],
+        ['bookingCheckedOut', 'admin', 'checked-out'], ['adminConfirmed', 'customer', 'confirmed'],
+        ['bookingCancelled', 'admin', 'cancelled'],
+    ] as [$context, $recipient, $savedStatus]) {
+        Functions::$booking['status'] = $savedStatus;
+        $mail->messages = [];
+        $mail->doEmail($context, $recipient, 42);
+        mailExpect(count($mail->messages) === 1, "A $context notification without a status change must not trigger a calendar copy.");
+    }
+    $mail->messages = [];
+    $mail->doEmail('adminConfirmed', 'customer', 42, 'confirmed');
+    mailExpect(count($mail->messages) === 1, 'An outdated confirmation must not generate a calendar copy for a now-cancelled booking.');
+
+    $actions = (new ReflectionClass(RRZE\RSVP\Actions::class))->newInstanceWithoutConstructor();
+    (new ReflectionProperty($actions, 'email'))->setValue($actions, $mail);
+    $options = (object) ['email_notification_if_cancel' => 'off'];
+    (new ReflectionProperty($actions, 'options'))->setValue($actions, $options);
+    $guestReply = new ReflectionMethod($actions, 'bookingReplyCustomer');
+    $adminReply = new ReflectionMethod($actions, 'bookingReplyAdmin');
+    $mail->messages = [];
+    Functions::$booking['status'] = 'booked';
+    $guestReply->invoke($actions, 42, Functions::$booking, 'confirm');
+    mailExpect(Functions::$booking['status'] === 'customer-confirmed'
+        && array_column($mail->messages, 'to') === ['guest@example.invalid', 'admin@example.invalid'],
+        'A request awaiting approval has no calendar event yet.');
+    $mail->messages = [];
+    $pending = Functions::$booking;
+    $adminReply->invoke($actions, 42, $pending, 'confirm');
+    $adminReply->invoke($actions, 42, $pending, 'confirm');
+    mailExpect(array_column($mail->messages, 'to') === ['guest@example.invalid', 'copy@example.invalid']
+        && !str_contains($mail->messages[1]['calendar'], 'STATUS:CANCELLED'), 'Only one concurrent manager approval may notify or create a calendar event.');
+    $mail->messages = [];
+    $confirmed = Functions::$booking;
+    $adminReply->invoke($actions, 42, $confirmed, 'cancel');
+    $adminReply->invoke($actions, 42, $confirmed, 'cancel');
+    mailExpect(array_column($mail->messages, 'to') === ['guest@example.invalid', 'copy@example.invalid']
+        && str_contains($mail->messages[1]['calendar'], 'STATUS:CANCELLED')
+        && str_contains($mail->messages[1]['altMessage'], 'by the administrator'), 'Only one manager cancellation is delivered with the cancelled calendar.');
+
+    $GLOBALS['mail_room_meta']['rrze-rsvp-room-auto-confirmation'] = ['on'];
+    foreach (['off', 'on'] as $notify) {
+        $options->email_notification_if_cancel = $notify;
+        $mail->messages = [];
+        Functions::$booking['status'] = 'booked';
+        $pending = Functions::$booking;
+        $guestReply->invoke($actions, 42, $pending, 'confirm');
+        $guestReply->invoke($actions, 42, $pending, 'confirm');
+        mailExpect(Functions::$booking['status'] === 'confirmed'
+            && array_column($mail->messages, 'to') === ['guest@example.invalid', 'copy@example.invalid'],
+            'Automatic approval saves the status before delivering a single copy.');
+        $mail->messages = [];
+        $confirmed = Functions::$booking;
+        $guestReply->invoke($actions, 42, $confirmed, 'maybe-cancel');
+        $guestReply->invoke($actions, 42, $confirmed, 'maybe-cancel');
+        $expected = $notify === 'on' ? ['admin@example.invalid', 'copy@example.invalid'] : ['copy@example.invalid'];
+        $copy = end($mail->messages);
+        mailExpect(array_column($mail->messages, 'to') === $expected && str_contains($copy['altMessage'], 'by the customer')
+            && str_contains($copy['calendar'], 'STATUS:CANCELLED'), 'Customer cancellation copy is independent of administrator notification preferences.');
+    }
+
+    $manual = new ReflectionProperty($actions, 'manualReservations');
+    $mail->messages = [];
+    foreach (['cancelled', 'confirmed', 'confirmed', 'cancelled', 'cancelled'] as $index => $status) {
+        $manual->setValue($actions, [42 => ['lock' => 'test', 'changed' => false]]);
+        $actions->transitionBookingStatus('publish', $index === 0 ? 'auto-draft' : 'publish', (object) ['post_type' => 'booking', 'ID' => 42]);
+        Functions::$booking['status'] = $status;
+        $actions->finishManualReservation(42);
+    }
+    mailExpect(array_column($mail->messages, 'to') === ['copy@example.invalid', 'copy@example.invalid']
+        && array_column($mail->messages, 'subject') === ['New confirmed booking', 'Booking has been cancelled'],
+        'Saving unchanged manual bookings does not send extra copies or participant messages.');
+
+    $schedule = (new ReflectionClass(RRZE\RSVP\Schedule::class))->newInstanceWithoutConstructor();
+    (new ReflectionProperty($schedule, 'email'))->setValue($schedule, $mail);
+    $GLOBALS['mail_room_meta']['rrze-rsvp-room-force-to-confirm'] = ['on'];
+    $GLOBALS['mail_room_meta']['rrze-rsvp-room-force-to-checkin'] = ['on'];
+    $GLOBALS['mail_room_meta']['rrze-rsvp-room-check-in-time'] = ['10'];
+    foreach (['cancelUnconfirmedBookings' => 'booked', 'cancelNotCheckedInBookings' => 'confirmed'] as $method => $status) {
+        $mail->messages = [];
+        Functions::$booking['status'] = $status;
+        $job = new ReflectionMethod($schedule, $method);
+        $job->invoke($schedule);
+        $job->invoke($schedule);
+        mailExpect(array_column($mail->messages, 'to') === ['guest@example.invalid', 'copy@example.invalid']
+            && str_contains($mail->messages[1]['calendar'], 'STATUS:CANCELLED')
+            && !str_contains($mail->messages[1]['altMessage'], 'by the administrator'), 'A retried automatic cancellation sends one copy without attributing it to a manager.');
+    }
+    Functions::$booking['status'] = 'confirmed';
+    $GLOBALS['mail_room_meta']['rrze-rsvp-room-auto-confirmation'] = ['off'];
     unset($GLOBALS['mail_room_meta']['rrze-rsvp-room-send-to-email']);
     foreach (['no-check', 'consultation'] as $mode) {
         $GLOBALS['mail_room_meta']['rrze-rsvp-room-bookingmode'] = [$mode];

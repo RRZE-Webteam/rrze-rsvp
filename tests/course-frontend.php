@@ -19,6 +19,9 @@ class WP_Error
         $this->message = $message;
         $this->data = $data;
     }
+
+    /** @return string Stable error identifier. */
+    public function get_error_code(): string { return $this->code; }
 }
 
 /** Incoming request double supporting body and case-insensitive header access. */
@@ -92,23 +95,45 @@ use RRZE\RSVP\Courses\Frontend;
 /** Fixture readers; direct database behavior belongs to the core integration suite. */
 class FrontendRepository extends Repository
 {
-    public array $course = ['id' => 12, 'post_status' => 'publish', 'is_public' => true, 'settings' => ['access' => 'sso_or_email']];
+    public array $course = ['id' => 12, 'post_status' => 'publish', 'published_at' => 1, 'is_public' => true, 'settings' => ['access' => 'sso_or_email']];
     public array $dates;
+    public array $requests = [];
+    public bool $failRead = false;
+    public ?WP_Error $courseError = null;
 
     /** Create one public, one draft and one started date. */
     public function __construct()
     {
-        $date = ['id' => 42, 'course_id' => 12, 'post_status' => 'publish', 'start' => time() + 7200];
+        $date = ['id' => 42, 'course_id' => 12, 'post_status' => 'publish', 'start' => time() + 7200,
+            'end' => time() + 14400, 'registration_start' => 0, 'registration_end' => 0, 'location' => 'Test room',
+            'capacity' => 20, 'state' => 'open', 'guest_email' => 'private@example.invalid', 'token' => 'secret'];
         $this->dates = [42 => $date, 43 => array_merge($date, ['id' => 43, 'post_status' => 'draft']),
             44 => array_merge($date, ['id' => 44, 'start' => time() - 600])];
     }
 
-    /** @param int $id Course ID. @return array Fixture. */
-    public function getCourse(int $id) { return $this->course; }
+    /** @param int $id Course ID. @return array|WP_Error Fixture or lookup failure. */
+    public function getCourse(int $id) { return $this->courseError ?? $this->course; }
     /** @param int $id Date ID. @return array|WP_Error Fixture or not found. */
     public function getOccurrence(int $id) { return $this->dates[$id] ?? new WP_Error('not_found', 'Missing'); }
     /** @param int $courseId Course ID. @param bool $futureOnly Future filter. @return array Fixtures. */
     public function getOccurrences(int $courseId, bool $futureOnly = false): array { return array_values($this->dates); }
+
+    /**
+     * Simulate the capacity query without loading private booking DTOs.
+     *
+     * @param int[] $occurrenceIds Public date IDs.
+     * @return array Minimal confirmed, pending and expired booking records.
+     */
+    public function capacityStates(array $occurrenceIds): array
+    {
+        $this->requests[] = $occurrenceIds;
+        if ($this->failRead) {
+            throw new RuntimeException('Read failed.');
+        }
+        return [42 => array_merge(array_fill(0, 14, ['status' => 'confirmed']),
+            array_fill(0, 3, ['status' => 'customer-confirmed']),
+            [['status' => 'booked', 'expires_at' => time() + 60], ['status' => 'booked', 'expires_at' => time() - 60]])];
+    }
 }
 
 /** Spy service records trust and command parameters without modifying data or sending mail. */
@@ -119,12 +144,26 @@ class FrontendService extends BookingService
     public array $result = ['id' => 71, 'course_id' => 12, 'occurrence_id' => 42, 'status' => 'booked', 'expires_at' => 1800000000,
         'created' => true, 'guest_email' => 'private@example.invalid', 'verify_token' => 'private-token'];
 
-    /** @param int $id Occurrence ID. @return array Deliberately contains private fields to test the boundary allowlist. */
-    public function availability(int $id)
+    /** @return bool Simulate transactional storage. */
+    public function supportsTransactions(): bool { return true; }
+
+    /**
+     * Override the display times and availability reason after the real batch read.
+     *
+     * @param array $course Course fixture.
+     * @param bool $upcomingOnly Public filter.
+     * @return array|WP_Error Rows with fixed dates for the DST boundary test.
+     */
+    public function courseAvailability(array $course, bool $upcomingOnly = true)
     {
-        return ['occurrence_id' => $id, 'course_id' => 12, 'capacity' => 20, 'free' => 2, 'confirmed' => 14, 'pending' => 4,
-            'bookable' => $this->reason === 'available', 'reason' => $this->reason, 'start' => 1792888200, 'end' => 1792895400,
-            'location' => 'Test room', 'guest_email' => 'private@example.invalid', 'token' => 'secret'];
+        $rows = parent::courseAvailability($course, $upcomingOnly);
+        if (!is_wp_error($rows) && isset($rows[0])) {
+            $rows[0]['start'] = 1792888200;
+            $rows[0]['end'] = 1792895400;
+            $rows[0]['bookable'] = $this->reason === 'available';
+            $rows[0]['reason'] = $this->reason;
+        }
+        return $rows;
     }
 
     /** @param int $id Date ID. @param array $person Submitted identity. @param string $requestId Retry identity. @param bool $trusted Trusted server flag. @return array Public result fixture. */
@@ -169,6 +208,18 @@ frontendAssert(!isset($date['guest_email'], $date['token'], $date['confirmed'], 
 frontendAssert($date['free'] === 2 && $date['message'] === '2 places available', 'Capacity and plural label must agree.');
 frontendAssert($response->headers['Cache-Control'] === 'no-store, private', 'Availability must never be cached.');
 frontendAssert(strpos($date['label'], '2026-10-25, 02:30 – 03:30') !== false, 'UTC times across the DST boundary use the site timezone.');
+$repository->dates[45] = array_merge($repository->dates[42], ['id' => 45]);
+$batch = $frontend->occurrences($request);
+frontendAssert($repository->requests === [[42], [42, 45]] && array_column($batch->data['occurrences'], 'free') === [2, 20],
+    'Each list needs one read restricted to its public upcoming dates, including dates without bookings.');
+unset($repository->dates[45]);
+$repository->failRead = true;
+$failed = $frontend->occurrences($request);
+frontendAssert(is_wp_error($failed) && $failed->data['status'] === 503, 'A failed capacity read cannot advertise free places.');
+$repository->failRead = false;
+$repository->courseError = new WP_Error('course_storage_error', 'Unavailable', ['status' => 503]);
+frontendAssert($frontend->occurrences($request) === $repository->courseError, 'Unavailable course settings must surface as a storage error.');
+$repository->courseError = null;
 $repository->course['post_status'] = 'draft';
 $repository->course['is_public'] = false;
 frontendAssert($frontend->occurrences($request) instanceof WP_Error, 'Draft courses cannot leak occurrence details.');

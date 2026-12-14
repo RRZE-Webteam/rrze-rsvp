@@ -6,9 +6,9 @@
  */
 
 use RRZE\RSVP\Blocks\{BookingBlock, Context, Editor};
-use RRZE\RSVP\Courses\{Model, PostTypes};
+use RRZE\RSVP\Courses\{BookingService, Model, PostTypes};
 use RRZE\RSVP\Shortcodes\Bookings;
-use RRZE\RSVP\{Functions, ICS, RoomSlots, Settings};
+use RRZE\RSVP\{Functions, ICS, RoomReservations, RoomSlots, Settings};
 
 if (!defined('WP_CLI') || !WP_CLI) {
     throw new RuntimeException('Run this integration test through WP-CLI.');
@@ -98,6 +98,104 @@ function blockAjax(Bookings $adapter, string $method, array $input): string
         ob_end_clean();
     }
     throw new RuntimeException('Expected AJAX termination.');
+}
+
+/**
+ * Follow the conflict redirect and verify the link shown to the affected guest.
+ *
+ * @param Bookings $adapter Room form controller.
+ * @param array $input Submission for an already occupied seat.
+ * @param Context|null $context Addressed block or null for a legacy shortcode.
+ * @param Context $other Duplicate block on the same page.
+ * @return void
+ */
+function blockCheckSeatConflict(Bookings $adapter, array $input, ?Context $context, Context $other): void
+{
+    $_GET = [];
+    $room = $input['rsvp_room'];
+    $date = $input['rsvp_date'];
+    $url = blockSubmit($adapter, $input + ['_wp_http_referer' => 'https://foreign.invalid/?unrelated=1']);
+    parse_str((string) wp_parse_url($url, PHP_URL_QUERY), $result);
+    blockCheck(isset($result['booking']) && !isset($result['url']), 'Conflict must not forward a nested return target');
+    blockCheck(wp_parse_url($url, PHP_URL_FRAGMENT) === $context?->prefix(), 'Conflict redirect targeted the wrong form');
+    $_POST = [];
+    $_GET = $_REQUEST = $result;
+    $title = __('Seat already booked', 'rrze-rsvp');
+    $html = $context ? $adapter->renderBlock($context) : $adapter->shortcodeBooking(['room' => $room]);
+    blockCheck(str_contains($html, $title), 'Missing seat conflict feedback after redirect');
+    blockCheck(!str_contains($adapter->renderBlock($other), $title), 'Conflict notice leaked to a different block');
+    $document = new DOMDocument();
+    @$document->loadHTML('<?xml encoding="UTF-8">' . $html);
+    $link = (new DOMXPath($document))->query('//*[@role="alert"]/a')->item(0);
+    $expected = $context ? $context->url(['bookingdate' => $date])
+        : add_query_arg(['bookingdate' => $date, 'room_id' => $room], get_permalink());
+    blockCheck($link && $link->getAttribute('href') === $expected, 'Conflict link must reopen this room and day without stale seat data');
+    if ($context) {
+        blockCheck(!str_contains($adapter->shortcodeBooking(['room' => $room]), $title), 'Block conflict leaked to shortcode');
+        $_GET = array_replace($result, $other->fields());
+        blockCheck(!str_contains($adapter->renderBlock($other), $title), 'Conflict token accepted for another block instance');
+    } else {
+        $_GET['bookingdate'] = current_datetime()->modify('+2 days')->format('Y-m-d');
+        blockCheck(!str_contains($adapter->shortcodeBooking(['room' => $room]), $title), 'Conflict token accepted for another booking date');
+    }
+    $_GET = $_POST = $_REQUEST = [];
+}
+
+/**
+ * Exercise the actual room and course writers in both orders across Berlin's UTC offsets.
+ *
+ * @param int $course Published synthetic course.
+ * @return void
+ */
+function blockCheckRoomAndCourse(int $course): void
+{
+    global $ids;
+    $room = blockFixture('room', 'Synthetic room for course conflict checks');
+    update_post_meta($room, 'rrze-rsvp-room-bookingmode', 'reservation');
+    update_post_meta($room, 'rrze-rsvp-room-timeslots', [[
+        'rrze-rsvp-room-weekday' => ['1', '2', '3', '4', '5', '6', '7'],
+        'rrze-rsvp-room-starttime' => '09:00', 'rrze-rsvp-room-endtime' => '10:00',
+    ]]);
+    $seat = blockFixture('seat', 'Synthetic room seat');
+    $secondSeat = blockFixture('seat', 'Synthetic alternate seat');
+    update_post_meta($seat, 'rrze-rsvp-seat-room', $room);
+    update_post_meta($secondSeat, 'rrze-rsvp-seat-room', $room);
+    update_post_meta($course, Model::COURSE_SETTINGS_META, ['auto_confirm' => true]);
+    $service = new BookingService();
+    $person = ['firstname' => 'Synthetic', 'lastname' => 'Guest', 'email' => 'room-course-' . $room . '@example.invalid', 'consent' => true];
+    $email = Functions::crypt($person['email']);
+    $meta = ['rrze-rsvp-booking-guest-email' => $email, 'rrze-rsvp-booking-status' => 'confirmed'];
+    $berlin = new DateTimeZone('Europe/Berlin');
+    $year = (int) gmdate('Y') + 1;
+    // Both courses start at 09:00 UTC, which is exactly the stored wall-clock start of the earlier room slot.
+    foreach (['01' => '10:00', '07' => '11:00'] as $month => $courseTime) {
+        foreach (['15' => ['course', 'room'], '16' => ['room', 'course']] as $day => $order) {
+            $date = "$year-$month-$day";
+            $start = (new DateTimeImmutable("$date $courseTime", $berlin))->getTimestamp();
+            $occurrence = blockFixture(Model::DATE_TYPE, 'Synthetic seasonal course date', ['post_parent' => $course]);
+            update_post_meta($occurrence, Model::OCCURRENCE_META, [
+                'start' => $start, 'end' => $start + HOUR_IN_SECONDS, 'capacity' => 1, 'location' => 'Synthetic campus',
+            ]);
+            foreach ($order as $type) {
+                if ($type === 'course') {
+                    $result = $service->book($occurrence, $person, wp_generate_uuid4(), true);
+                    blockCheck(!is_wp_error($result), "Course reservation failed on $date");
+                    $ids[] = $result['id'];
+                    blockCheck($result['status'] === 'confirmed', 'Expected a confirmed course booking');
+                } else {
+                    $booking = RoomReservations::create($room, $seat, $date, '09:00', null, false, $meta);
+                    blockCheck(is_int($booking), "Independent room reservation failed on $date");
+                    $ids[] = $booking;
+                }
+            }
+            blockCheck(!RoomReservations::guestBusy($email, $start, $start + HOUR_IN_SECONDS, $booking),
+                "Editing the existing room reservation must ignore the course on $date");
+            $duplicate = RoomReservations::create($room, $secondSeat, $date, '09:00', null, false, $meta);
+            if (is_int($duplicate)) $ids[] = $duplicate;
+            blockCheck(is_wp_error($duplicate) && $duplicate->get_error_code() === 'multiple_booking',
+                "A second room reservation for the same person must still conflict on $date");
+        }
+    }
 }
 add_filter('pre_wp_mail', 'blockInterceptMail', 10, 2);
 add_filter('wp_redirect', 'blockRedirect', -100);
@@ -239,7 +337,9 @@ try {
     blockCheck(str_contains($checkedInReceipt, __('Check in has been completed.', 'rrze-rsvp'))
         && str_contains($checkedInReceipt, 'action=checkout'), 'Checked-in receipt lacks confirmation or checkout');
     $sent = $mails;
-    blockSubmit($adapter, $input);
+    blockCheckSeatConflict($adapter, $input, $first, $second);
+    $stripped['rrze_rsvp_post_nonce_field'] = wp_create_nonce('post_nonce');
+    blockCheckSeatConflict($adapter, $stripped, null, $second);
     blockCheck((int) wp_count_posts('booking')->publish === $before + 1 && $mails === $sent, 'Repeated submission created duplicate booking/mail');
     // Reuse the real form, AJAX entry point, booking writer and receipt with an independent flexible room.
     $_GET = $_POST = $_REQUEST = [];
@@ -289,6 +389,7 @@ try {
     blockCheck($matrix[$foreignSeat] === ['09:00 - 09:20' => 'available', '09:20 - 10:20' => 'confirmed', '10:20 - 12:00' => 'available'],
         'Display divides the opening at actual booking boundaries');
     $_GET = $_POST = $_REQUEST = [];
+    blockCheckRoomAndCourse($course);
     wp_set_current_user((int) $admins[0]);
     (new RRZE\RSVP\Actions())->onLoaded();
     // Under WP-CLI the plugin loads after init. Attach the same CMB2 saver as the booking editor.

@@ -29,6 +29,8 @@ Das System eignet sich auch für die Verwaltung von Sprechstundenterminen.
 
 ## Dokumentation
 
+Der [Rollout-Leitfaden für 3.0.0](docs/rollout.md) beschreibt die Prüfung des Updates von 2.11.8, den Pilotbetrieb und den Rückwechsel mit bestehenden Kursbuchungen.
+
 Eine vollständige Dokumentation mit vielen Anwendungsbeispielen findet sich auf der Seite:
 https://www.wordpress.rrze.fau.de/plugins/fau-und-rrze-plugins/rsvp/
 

@@ -40,7 +40,7 @@ function initializePicker(picker) {
     const timeHost = picker.querySelector('.rsvp-time-container');
     const seatHost = picker.querySelector('.rsvp-seat-container');
     const status = picker.querySelector('.rsvp-picker-status');
-    const retry = picker.querySelector('.rsvp-picker-retry');
+    const retry = picker.querySelector('.rsvp-picker-retry:not(.rsvp-calendar-retry)');
     const summary = picker.querySelector('.rsvp-picker-summary');
     const submit = form.querySelector('[type="submit"]');
     const labels = rsvp_booking.picker;

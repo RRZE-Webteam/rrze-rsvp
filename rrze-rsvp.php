@@ -37,9 +37,6 @@ register_deactivation_hook(__FILE__, __NAMESPACE__ . '\deactivation');
 
 add_action('plugins_loaded', __NAMESPACE__ . '\loaded');
 
-// Load the plugin's text domain for localization.
-add_action('init', fn() => load_plugin_textdomain('rrze-rsvp', false, dirname(plugin_basename(__FILE__)) . '/languages'));
-
 /**
  * Initialize site roles and register post types before flushing rewrite rules.
  *
@@ -166,6 +163,7 @@ function loaded()
         return;
     }
 
-    // If there are no errors, create an instance of the 'Main' class and trigger its 'loaded' method.
-    (new Main(__FILE__))->onLoaded();
+    // Settings translate their defaults during construction. Wait for the site
+    // locale, while still registering all the plugin's init callbacks in time.
+    add_action('after_setup_theme', [new Main(__FILE__), 'onLoaded'], 0);
 }

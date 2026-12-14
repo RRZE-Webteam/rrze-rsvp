@@ -2,25 +2,23 @@
  * RRZE-RSVP Plugin: Frontend Dependencies
  */
 
-// Mixins
-@import "mixins";
-
 // Shortcode output
-@import "shortcode";
+@use "shortcode";
 
 // Formfields
-@import "form";
+@use "form";
 
 // Booking Reply
-@import "booking-reply";
+@use "booking-reply";
 
 // CPT Single View / Embedded
-@import "cpt";
+@use "cpt";
 
 // Seat check in/out
-@import "seat-check-inout";
+@use "seat-check-inout";
 
 // FAU Elemental Theme Compatibility
-@import "fau-elemental";
+@use "fau-elemental";
+
 // Booking picker, isolated from inherited table and form-control styling.
-@import "booking-picker";
+@use "booking-picker";

@@ -740,24 +740,42 @@ class Bookings extends Shortcodes
         return $this->template->getContent('shortcode/booking-error', $data);
     }
 
-    /** @return string Render the addressed seat conflict with a local block return URL. */
+    /**
+     * Bind a conflict notice to stable form data without sending a nested return URL.
+     *
+     * @param Context|null $context Authenticated block, or null for a legacy shortcode.
+     * @param int $room Requested room ID.
+     * @param string $date Local booking day.
+     * @return string Nonce action identifying the form and day.
+     */
+    private function seatConflictAction(?Context $context, int $room, string $date): string
+    {
+        $source = $context ? $context->action() : get_permalink() . ':room:' . $room;
+        return 'seat_unavailable-' . $source . ':' . $date;
+    }
+
+    /** @return string Render the addressed seat conflict with a local link back to the same booking day. */
     protected function seatUnavailableError()
     {
-        if (!isset($this->viewRequest['url']) || !isset($this->viewRequest['booking']) || !wp_verify_nonce($this->viewRequest['booking'], 'seat_unavailable-' . $this->viewRequest['url'])) {
+        $room = $this->renderContext?->resourceId ?? absint($this->viewRequest['room_id'] ?? 0);
+        $date = $this->viewRequest['bookingdate'] ?? '';
+        if (!$room || !isset($this->viewRequest['booking']) || !$this->isCalendarDate($date)
+            || !wp_verify_nonce($this->viewRequest['booking'], $this->seatConflictAction($this->renderContext, $room, $date))) {
             return '';
         }
-        // $url = $this->viewRequest['url'];
-        $url = $this->renderContext ? $this->renderContext->url() : esc_url_raw($this->viewRequest['url']);
 
-        if (sanitize_text_field($url) != $url) {
-            return '';
+        $selection = ['bookingdate' => $date];
+        if ($this->nonce) {
+            $selection['nonce'] = $this->nonce;
         }
+        $url = $this->renderContext ? $this->renderContext->url($selection)
+            : add_query_arg($selection + ['room_id' => $room], get_permalink());
 
         $data = [];
         $data['seat_unavailable_error'] = true;
         $data['seat_already_booked'] = __('Seat already booked', 'rrze-rsvp');
         $data['message'] = __('<strong>Sorry! The seat you selected is no longer available.</strong><br>Please try again.', 'rrze-rsvp');
-        $data['backlink'] = sprintf(__('<a href="%s">Back to booking form &rarr;</a>', 'rrze-rsvp'), $url);
+        $data['backlink'] = sprintf(__('<a href="%s">Back to booking form &rarr;</a>', 'rrze-rsvp'), esc_url($url));
 
         return $this->template->getContent('shortcode/booking-error', $data);
     }
@@ -1145,11 +1163,16 @@ class Bookings extends Shortcodes
                 wp_die($this->roomAccessMessage(), '', ['response' => 403]);
             }
             $parameters = ['nonce' => $this->nonce];
-            $suffix = $this->nonce;
             if ($code === 'seat_unavailable') {
-                $suffix = $parameters['url'] = urlencode(wp_get_referer());
+                $parameters['bookingdate'] = $booking_date;
+                if (!$context) {
+                    $parameters['room_id'] = $room_id;
+                }
+                $action = $this->seatConflictAction($context, $room_id, $booking_date);
+            } else {
+                $action = $code . '-' . $this->nonce;
             }
-            $parameters['booking'] = wp_create_nonce($code . '-' . $suffix);
+            $parameters['booking'] = wp_create_nonce($action);
             $this->redirectBooking(add_query_arg($parameters, get_permalink()));
             exit;
         }

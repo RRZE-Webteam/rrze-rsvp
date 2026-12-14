@@ -173,25 +173,22 @@ class Frontend
      * Return published future occurrences using an explicit public-field allowlist.
      *
      * @param WP_REST_Request $request Request containing the course ID.
-     * @return WP_REST_Response|WP_Error Safe course availability or a not-found error.
+     * @return WP_REST_Response|WP_Error Safe course availability or a lookup or storage error.
      */
     public function occurrences(WP_REST_Request $request)
     {
         $course = $this->repository->getCourse((int) $request->get_param('id'));
-        if (is_wp_error($course) || !$course['is_public']) {
+        if (is_wp_error($course)) {
+            return $course->get_error_code() === 'course_storage_error' ? $course : $this->notFound();
+        }
+        if (!$course['is_public']) {
             return $this->notFound();
         }
-        $rows = [];
-        foreach ($this->repository->getOccurrences($course['id'], true) as $date) {
-            if ($date['post_status'] !== 'publish' || $date['start'] <= time()) {
-                continue;
-            }
-            $availability = $this->service->availability($date['id']);
-            if (!is_wp_error($availability)) {
-                $rows[] = $this->publicAvailability($availability);
-            }
+        $rows = $this->service->courseAvailability($course);
+        if (is_wp_error($rows)) {
+            return $rows;
         }
-        return $this->response(['courseId' => $course['id'], 'occurrences' => $rows]);
+        return $this->response(['courseId' => $course['id'], 'occurrences' => array_map([$this, 'publicAvailability'], $rows)]);
     }
 
     /**
@@ -286,15 +283,11 @@ class Frontend
         $formAllowed = !$requiresSso || $identity['authenticated'];
         $allowedDomains = Model::normalizeEmailDomains($course['settings']['allowed_email_domains'] ?? []) ?? [];
         $uid = wp_unique_id('rsvp-course-');
-        $dates = [];
-        foreach ($this->repository->getOccurrences($course['id'], true) as $date) {
-            if ($date['post_status'] === 'publish' && $date['start'] > time()) {
-                $availability = $this->service->availability($date['id']);
-                if (!is_wp_error($availability)) {
-                    $dates[] = $this->publicAvailability($availability);
-                }
-            }
+        $rows = $this->service->courseAvailability($course);
+        if (is_wp_error($rows)) {
+            return '<p class="rrze-rsvp-course-unavailable">' . esc_html($rows->get_error_message()) . '</p>';
         }
+        $dates = array_map([$this, 'publicAvailability'], $rows);
         ob_start();
         ?>
         <section class="rrze-rsvp-course" aria-labelledby="<?php echo esc_attr($uid); ?>title" data-course-id="<?php echo esc_attr($course['id']); ?>">

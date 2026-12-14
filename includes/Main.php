@@ -34,6 +34,8 @@ class Main
      */
     public function onLoaded()
     {
+        load_plugin_textdomain('rrze-rsvp', false, dirname(plugin_basename($this->pluginFile)) . '/languages');
+
         // Settings
         $settings = new Settings($this->pluginFile);
         $settings->onLoaded();

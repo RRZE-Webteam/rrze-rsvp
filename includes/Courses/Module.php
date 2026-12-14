@@ -3,7 +3,6 @@
 namespace RRZE\RSVP\Courses;
 
 use RRZE\RSVP\Users;
-use RRZE\RSVP\Capabilities;
 
 defined('ABSPATH') || exit;
 
@@ -37,7 +36,8 @@ final class Module
     }
 
     /**
-     * Grant course rights once per site and when RSVP recreates its booking role.
+     * Initialize a site without activation and grant course rights once per site.
+     * Recreating a booking role preserves the other roles' later customizations.
      *
      * @return void
      */
@@ -56,9 +56,12 @@ final class Module
 
         $capabilities = array_values((array) $type->cap);
         if ($needsBookingRole) {
+            // Network sites may never run the per-site activation hook. Only
+            // initialize legacy rights once, preserving later role changes.
+            if ($needsMigration) {
+                Users::addRoleCaps();
+            }
             Users::createBookingRole();
-            // A fresh network site may never have run the plugin's activation hook.
-            $capabilities = array_merge($capabilities, array_values((array) Capabilities::getCptCaps('booking')));
         }
         $roleNames = $needsMigration ? ['administrator', 'editor', Users::BOOKING_ROLE] : [Users::BOOKING_ROLE];
         foreach ($roleNames as $roleName) {

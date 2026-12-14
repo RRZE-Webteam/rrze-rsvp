@@ -84,9 +84,56 @@ class BookingService
         if (is_wp_error($course)) {
             return $course;
         }
-        $counts = Model::counts($this->repository->getBookingsForOccurrence($occurrenceId), (int) $date['capacity'], time());
-        $reason = $this->availabilityReason($course, $date, $counts, time());
-        return array_merge($counts, ['occurrence_id' => $occurrenceId, 'course_id' => $date['course_id'],
+        $states = $this->repository->capacityStates([$occurrenceId]);
+        return $this->dateAvailability($course, $date, $states[$occurrenceId] ?? [], time());
+    }
+
+    /**
+     * Load all date rows and their capacity with two reads regardless of attendance.
+     * The public controller must still select the fields appropriate for visitors.
+     *
+     * @param array $course Course DTO.
+     * @param bool $upcomingOnly Limit the result to published dates yet to start.
+     * @return array|WP_Error Date DTOs with counts, or an error for the whole read.
+     */
+    public function courseAvailability(array $course, bool $upcomingOnly = true)
+    {
+        $previous = $this->repository->setStrictReads(true);
+        try {
+            $dates = [];
+            $now = time();
+            foreach ($this->repository->getOccurrences($course['id'], $upcomingOnly) as $date) {
+                if (!$upcomingOnly || ($date['post_status'] === 'publish' && $date['start'] > $now)) {
+                    $dates[] = $date;
+                }
+            }
+            $states = $this->repository->capacityStates(array_column($dates, 'id'));
+            $rows = [];
+            foreach ($dates as $date) {
+                $rows[] = array_merge($date, $this->dateAvailability($course, $date, $states[$date['id']] ?? [], $now));
+            }
+            return $rows;
+        } catch (Throwable $error) {
+            return $this->error('storage_error', __('Availability could not be read. Please try again.', 'rrze-rsvp'), 503);
+        } finally {
+            $this->repository->setStrictReads($previous);
+        }
+    }
+
+    /**
+     * Apply the same expiry and registration rules to individual dates and lists.
+     *
+     * @param array $course Course DTO.
+     * @param array $date Occurrence DTO.
+     * @param array $states Booking statuses and verification deadlines.
+     * @param int $now UTC epoch for this read.
+     * @return array Availability and counts without participant data.
+     */
+    private function dateAvailability(array $course, array $date, array $states, int $now): array
+    {
+        $counts = Model::counts($states, (int) $date['capacity'], $now);
+        $reason = $this->availabilityReason($course, $date, $counts, $now);
+        return array_merge($counts, ['occurrence_id' => $date['id'], 'course_id' => $date['course_id'],
             'bookable' => $reason === 'available', 'reason' => $reason, 'start' => $date['start'],
             'end' => $date['end'], 'location' => $date['location']]);
     }
@@ -273,10 +320,11 @@ class BookingService
         if (is_wp_error($date)) {
             return $date;
         }
-        if (!current_user_can('delete_post', $date['course_id'])) {
+        $scheduled = $this->isScheduledDeletion($force);
+        if (!$scheduled && !current_user_can('delete_post', $date['course_id'])) {
             return $this->error('forbidden', __('You cannot delete this course date.', 'rrze-rsvp'), 403);
         }
-        return $this->forOccurrence($occurrenceId, 'removeOccurrence', [$force]);
+        return $this->forOccurrence($occurrenceId, 'removeOccurrence', [$force, $scheduled]);
     }
 
     /**
@@ -288,10 +336,48 @@ class BookingService
      */
     public function deleteCourse(int $courseId, bool $force = false)
     {
-        if (!current_user_can('delete_post', $courseId)) {
+        $scheduled = $this->isScheduledDeletion($force);
+        if (!$scheduled && !current_user_can('delete_post', $courseId)) {
             return $this->error('forbidden', __('You cannot delete this course.', 'rrze-rsvp'), 403);
         }
-        return $this->transaction($courseId, 0, 'removeCourse', [$force]);
+        return $this->transaction($courseId, 0, 'removeCourse', [$force, $scheduled]);
+    }
+
+    /**
+     * Recognize WordPress's two permanent cleanup paths, which have no acting user.
+     *
+     * @param bool $force Whether the request is a permanent deletion.
+     * @return bool Whether the locked record must satisfy core's cleanup criteria.
+     */
+    private function isScheduledDeletion(bool $force): bool
+    {
+        return $force && current_filter() === 'pre_delete_post' && wp_doing_cron()
+            && (doing_action('wp_scheduled_delete') || doing_action('wp_scheduled_auto_draft_delete'));
+    }
+
+    /**
+     * Recheck status and age under the post lock in case an editor restored the post.
+     * Use the database clock for auto-drafts just as wp_delete_auto_drafts() does.
+     *
+     * @param array $post Locked course or date DTO.
+     * @return bool Whether the current cleanup job may remove this specific record.
+     */
+    private function cleanupDue(array $post): bool
+    {
+        global $wpdb;
+        if ($post['post_status'] === 'trash' && doing_action('wp_scheduled_delete')) {
+            $trashed = (int) $this->repository->meta($post['id'], '_wp_trash_meta_time', 0);
+            return $trashed > 0 && $trashed < time() - DAY_IN_SECONDS * EMPTY_TRASH_DAYS;
+        }
+        if ($post['post_status'] !== 'auto-draft' || !doing_action('wp_scheduled_auto_draft_delete')) {
+            return false;
+        }
+        $due = $wpdb->get_var($wpdb->prepare(
+            "SELECT ID FROM {$wpdb->posts} WHERE ID = %d AND DATE_SUB(NOW(), INTERVAL 7 DAY) > post_date",
+            $post['id']
+        ));
+        $this->repository->checkRead();
+        return (bool) $due;
     }
 
     /**
@@ -300,10 +386,14 @@ class BookingService
      * @param array $course Course DTO.
      * @param array $date Date DTO.
      * @param bool $force Whether deletion is permanent.
+     * @param bool $scheduled Whether the WordPress cleanup deadline must be checked.
      * @return array|WP_Error Removal result.
      */
-    private function removeOccurrence(array $course, array $date, bool $force)
+    private function removeOccurrence(array $course, array $date, bool $force, bool $scheduled)
     {
+        if ($scheduled && !$this->cleanupDue($date)) {
+            return $this->error('forbidden', __('You cannot delete this course date.', 'rrze-rsvp'), 403);
+        }
         if ($this->repository->hasBookings($date['id'])) {
             return $this->error('retained', __('This course date still has retained bookings.', 'rrze-rsvp'), 409);
         }
@@ -321,11 +411,15 @@ class BookingService
      * @param array $course Course DTO.
      * @param array|null $date Unused date context.
      * @param bool $force Whether deletion is permanent.
+     * @param bool $scheduled Whether the WordPress cleanup deadline must be checked.
      * @return array|WP_Error Removal result.
      */
-    private function removeCourse(array $course, ?array $date, bool $force)
+    private function removeCourse(array $course, ?array $date, bool $force, bool $scheduled)
     {
         global $wpdb;
+        if ($scheduled && !$this->cleanupDue($course)) {
+            return $this->error('forbidden', __('You cannot delete this course.', 'rrze-rsvp'), 403);
+        }
         if ($this->repository->hasBookings($course['id'])) {
             return $this->error('retained', __('This course still has retained bookings.', 'rrze-rsvp'), 409);
         }

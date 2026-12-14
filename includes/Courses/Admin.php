@@ -33,7 +33,7 @@ final class Admin
     public function onLoaded(): void
     {
         add_action('add_meta_boxes', [$this, 'metaboxes'], 30, 2);
-        add_action('save_post_' . Model::COURSE_TYPE, [$this, 'saveSettings'], 20, 2);
+        add_filter('wp_insert_post_data', [$this, 'saveSettings'], 20, 2);
         add_action('admin_enqueue_scripts', [$this, 'enqueue']);
         add_action('admin_footer', [$this, 'footerForms']);
         add_action('admin_notices', [$this, 'notices']);
@@ -130,31 +130,57 @@ final class Admin
     }
 
     /**
-     * Save validated course settings and preserve rejected values for correction.
+     * Commit the editor's registration rules before WordPress can publish the course.
+     * The classic editor already has a post ID, even for an auto-draft.
      *
-     * @param int $postId Course post ID.
-     * @param WP_Post $post Course post.
-     * @return void
+     * @param array $data Slashed post data about to be written by WordPress.
+     * @param array $post Editor input including the existing ID.
+     * @return array Post data with publication withheld on a settings failure.
      */
-    public function saveSettings(int $postId, $post): void
+    public function saveSettings(array $data, array $post): array
     {
-        if (BookingService::isWriting() || wp_is_post_revision($postId) || wp_is_post_autosave($postId)
-            || !isset($_POST['rsvp_course_settings_nonce']) || !current_user_can('edit_post', $postId)
-            || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['rsvp_course_settings_nonce'])), 'rrze_rsvp_course_settings_' . $postId)) {
-            return;
+        if ($data['post_type'] !== Model::COURSE_TYPE || BookingService::isWriting()
+            || (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE)) {
+            return $data;
         }
+        $postId = (int) ($post['ID'] ?? 0);
+        $editorId = (int) ($_POST['post_ID'] ?? 0);
+        if ($editorId && $editorId !== $postId) {
+            return $data;
+        }
+        // A truncated editor request may omit the entire settings box, including its nonce.
+        $editorSave = $editorId && ($_POST['action'] ?? '') === 'editpost';
+        if (!$editorSave && !isset($_POST['rsvp_course_settings_nonce']) && !isset($_POST['rsvp_course_settings'])) {
+            return $data;
+        }
+        $nonce = $_POST['rsvp_course_settings_nonce'] ?? '';
         $raw = isset($_POST['rsvp_course_settings']) && is_array($_POST['rsvp_course_settings']) ? wp_unslash($_POST['rsvp_course_settings']) : [];
         $settings = [
-            'access' => sanitize_key(is_scalar($raw['access'] ?? '') ? (string) ($raw['access'] ?? '') : ''),
+            'access' => is_string($raw['access'] ?? null) ? $raw['access'] : '',
             'auto_confirm' => !empty($raw['auto_confirm']),
             'retention_days' => is_scalar($raw['retention_days'] ?? '') ? (string) ($raw['retention_days'] ?? '') : '',
             // Preserve invalid input for validation instead of silently weakening the restriction.
-            'allowed_email_domains' => array_key_exists('allowed_email_domains', $raw) ? $raw['allowed_email_domains'] : '',
+            'allowed_email_domains' => $raw['allowed_email_domains'] ?? null,
         ];
-        $result = $this->service->saveCourseSettings($postId, $settings);
+        $result = $postId && is_string($nonce) && wp_verify_nonce(wp_unslash($nonce), 'rrze_rsvp_course_settings_' . $postId)
+            ? $this->service->saveCourseSettings($postId, $settings)
+            : new WP_Error('course_admin_nonce', __('This action has expired. Reload the page and try again.', 'rrze-rsvp'));
         if (is_wp_error($result)) {
             $this->setFlash($postId, ['error' => $result->get_error_message(), 'settings' => $settings]);
+            if (in_array($data['post_status'], ['publish', 'future'], true)) {
+                $previous = $postId ? get_post($postId) : null;
+                if ($previous && $previous->post_status === 'publish') {
+                    // Keep the existing offer and its visibility, including any password.
+                    $data['post_status'] = 'publish';
+                    $data['post_password'] = wp_slash($previous->post_password);
+                    $data['post_date'] = $previous->post_date;
+                    $data['post_date_gmt'] = $previous->post_date_gmt;
+                } else {
+                    $data['post_status'] = 'draft';
+                }
+            }
         }
+        return $data;
     }
 
     /**
@@ -171,8 +197,14 @@ final class Admin
         }
         echo '<p>' . esc_html__('Each date is booked separately. Dates are saved with their own button; the course title and description use the usual Save button.', 'rrze-rsvp') . '</p>';
         echo '<p class="description">' . esc_html(sprintf(__('Times are entered in the website timezone: %s.', 'rrze-rsvp'), wp_timezone_string())) . '</p>';
+        $course = $this->repository->getCourse((int) $post->ID);
+        $dates = is_wp_error($course) ? $course : $this->service->courseAvailability($course, false);
+        if (is_wp_error($dates)) {
+            echo '<p>' . esc_html($dates->get_error_message()) . '</p>';
+            return;
+        }
         echo '<div class="rsvp-course-date-list">';
-        foreach ($this->repository->getOccurrences((int) $post->ID) as $date) {
+        foreach ($dates as $date) {
             echo $this->dateRow((int) $post->ID, $date);
         }
         echo $this->dateRow((int) $post->ID);
@@ -191,7 +223,7 @@ final class Admin
     {
         $id = (int) ($date['id'] ?? 0);
         $state = $date['state'] ?? 'open';
-        $availability = $id ? $this->service->availability($id) : [];
+        $availability = isset($date['held']) ? $date : ($id ? $this->service->availability($id) : []);
         $locked = !is_wp_error($availability) && !empty($availability['held']);
         $flash = $this->getFlash($courseId);
         if (($flash['target_id'] ?? -1) === $id && isset($flash['entered'])) {

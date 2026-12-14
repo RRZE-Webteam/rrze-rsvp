@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { JSDOM } = require('jsdom');
 const { latestRequest } = require('../src/shortcode/latest-request');
 
 /** @returns {Object} Controllable transport preserving request and cancellation evidence. */
@@ -72,6 +74,72 @@ test('separate month and appointment reads can complete without cancelling each 
         assert.equal((await month).status, 'success');
         server.calls[0].resolve('October slots');
         assert.equal((await day).status, 'success');
+    }
+);
+
+test('calendar and appointment retries repeat only their failed request and restore submission',
+    /** @returns {Promise<void>} Exercise the shipped controller with both retry buttons in their server-rendered order. */
+    async function retryPickerControls() {
+        const calendar = `<div class="rsvp-calendar" data-period="2026-10" data-end="2026-11-30">
+            <h3>October</h3><button type="button" class="rsvp-calendar-nav" data-direction="next"></button>
+            <input type="radio" name="rsvp_date" value="2026-10-30" checked></div>`;
+        const time = '<div class="rsvp-time-select"><input type="radio" name="rsvp_time" value="09:00" checked></div>';
+        const dom = new JSDOM(`<form><input name="rsvp_room" value="7"><fieldset class="rsvp-booking-picker">
+            <fieldset class="rsvp-date-container">${calendar}<span class="rsvp-calendar-status"></span>
+                <button type="button" class="rsvp-calendar-retry rsvp-picker-retry" hidden></button></fieldset>
+            <fieldset class="rsvp-time-container"><div class="rsvp-time-panel"><div class="rsvp-time-loading">
+                <span class="rsvp-loading-label"></span><span class="rsvp-loading-date"></span></div>${time}</div></fieldset>
+            <div class="rsvp-picker-feedback"><span class="rsvp-picker-status"></span>
+                <button type="button" class="rsvp-picker-retry" hidden></button></div>
+            <span class="rsvp-picker-summary"></span></fieldset><button type="submit">Book</button></form>`,
+            { runScripts: 'outside-only' });
+        try {
+            const { window } = dom;
+            const { document } = window;
+            const calls = [];
+            window.rsvp_booking = { picker: {}, nonce: 'fixture' };
+            window.fetch = /** @param {string} url Endpoint. @param {Object} request AJAX payload. @returns {Promise<Object>} Fail each action once. */
+                async function fetchOptions(url, request) {
+                    const payload = request.body.toString();
+                    const retry = calls.includes(payload);
+                    calls.push(payload);
+                    if (!retry) throw new Error('Offline');
+                    return { ok: true,
+                        /** @returns {Promise<Object>} Refreshed appointment choices. */
+                        async json() { return { time }; },
+                        /** @returns {Promise<string>} Replacement calendar. */
+                        async text() { return calendar; },
+                    };
+                };
+            window.eval(readFileSync(require.resolve('../build/shortcode.js'), 'utf8'));
+            await new Promise(setImmediate);
+            const calendarRetry = document.querySelector('.rsvp-calendar-retry');
+            const formRetry = document.querySelector('.rsvp-picker-feedback button');
+            const submit = document.querySelector('[type="submit"]');
+            document.querySelector('[name="rsvp_time"]').dispatchEvent(new window.Event('change', { bubbles: true }));
+            await new Promise(setImmediate);
+            assert.equal(formRetry.hidden, false);
+            assert.equal(calendarRetry.hidden, true);
+            assert.equal(submit.disabled, true);
+            document.querySelector('.rsvp-calendar-nav').click();
+            await new Promise(setImmediate);
+            assert.equal(calendarRetry.hidden, false);
+            formRetry.click();
+            await new Promise(setImmediate);
+            assert.equal(formRetry.hidden, true);
+            assert.equal(submit.disabled, false);
+            assert.equal(calendarRetry.hidden, false);
+            calendarRetry.click();
+            await new Promise(setImmediate);
+            assert.equal(calendarRetry.hidden, true);
+            assert.equal(submit.disabled, false);
+            assert.equal(calls.length, 4);
+            assert.match(calls[0], /action=UpdateForm/);
+            assert.match(calls[1], /action=UpdateCalendar/);
+            assert.deepEqual(calls.slice(2), calls.slice(0, 2));
+        } finally {
+            dom.window.close();
+        }
     }
 );
 

@@ -53,7 +53,7 @@ function courseTestRecordEvent(string $event, array $booking, array $tokens): vo
 }
 
 /**
- * Inject a real SQL failure on the next booking status metadata INSERT.
+ * Inject a real SQL failure on a selected course read or write.
  *
  * @param string $query SQL about to be executed.
  * @return string Original SQL or intentionally invalid test statement.
@@ -61,7 +61,9 @@ function courseTestRecordEvent(string $event, array $booking, array $tokens): vo
 function courseTestBreakMetadataWrite(string $query): string
 {
     global $courseTestBreakWrite, $courseTestBreakRead, $wpdb;
-    $breakRead = ($courseTestBreakRead === 'occupancy' && str_contains($query, 'SELECT p.ID FROM') && str_contains($query, 'ORDER BY p.ID'))
+    $breakRead = ($courseTestBreakRead === 'occupancy' && (str_contains($query, 'AS booking_status')
+            || (str_contains($query, 'SELECT p.ID FROM') && str_contains($query, 'ORDER BY p.ID'))))
+        || ($courseTestBreakRead === 'dates' && str_contains($query, 'AS occurrence_data'))
         || ($courseTestBreakRead === 'retained' && str_contains($query, 'SELECT p.ID FROM') && str_contains($query, 'LIMIT 1'))
         || ($courseTestBreakRead === 'settings' && str_contains($query, 'SELECT meta_value') && str_contains($query, Model::COURSE_SETTINGS_META))
         || ($courseTestBreakRead === 'postcommit' && !BookingService::isWriting() && str_contains($query, 'SELECT meta_value') && str_contains($query, Model::BOOKING_DATA_META));
@@ -291,6 +293,21 @@ try {
     }
     $availability = courseTestSuccess($service->availability($dateId));
     courseTestAssert($availability['confirmed'] === 14 && $availability['pending'] === 4 && $availability['free'] === 2, 'Real database occupancy must equal 14 + 4 + 2.');
+    $second = courseTestSuccess($service->saveOccurrence($courseId, ['start' => time() + 4 * DAY_IN_SECONDS,
+        'end' => time() + 4 * DAY_IN_SECONDS + 7200, 'capacity' => 3, 'location' => 'Empty course date']));
+    $course = courseTestSuccess($repository->getCourse($courseId));
+    $before = $wpdb->num_queries;
+    $batch = courseTestSuccess($service->courseAvailability($course));
+    courseTestAssert($wpdb->num_queries - $before === 2 && array_column($batch, 'free', 'id') === [$dateId => 2, $second['id'] => 3],
+        'All dates, including empty ones, must be counted in two queries without loading participants.');
+    foreach (['occupancy', 'dates'] as $readFailure) {
+        $courseTestBreakRead = $readFailure;
+        $oldSuppression = $wpdb->suppress_errors(true);
+        $failedBatch = $service->courseAvailability($course);
+        $wpdb->suppress_errors($oldSuppression);
+        courseTestAssert(is_wp_error($failedBatch) && $failedBatch->get_error_code() === 'course_storage_error',
+            'A failed list read must not display an empty course or open seats.');
+    }
     $eventCount = count($courseTestEvents);
     $replayed = courseTestSuccess($service->book($dateId, courseTestPerson('pending-3'), 'request-pending-3', true));
     courseTestAssert($replayed['id'] === $pending['id'] && count($courseTestEvents) === $eventCount, 'Retry must not create a new booking or notification.');
@@ -310,6 +327,8 @@ try {
     courseTestAssert(courseTestSuccess($service->availability($dateId))['free'] === 3, 'Cancellation must release a place.');
     courseTestAssert(is_wp_error($service->deleteBooking($pending['id'])), 'Cancellation must not bypass retention.');
     $guest = courseTestSuccess($service->book($dateId, courseTestPerson('guest'), 'guest-request-0001'));
+    courseTestAssert(courseTestSuccess($service->courseAvailability($course))[0]['held'] === 18,
+        'A guest awaiting verification must reserve capacity in the batch read.');
     $guestEvent = end($courseTestEvents);
     $guestData = $repository->meta($guest['id'], Model::BOOKING_DATA_META);
     courseTestAssert($guest['status'] === 'booked' && isset($guestEvent['tokens']['verify']) && !in_array($guestEvent['tokens']['verify'], $guestData, true), 'Guest verification secret is emitted but never stored in plaintext.');
@@ -327,9 +346,13 @@ try {
     $expired = courseTestSuccess($service->book($dateId, courseTestPerson('expired'), 'expired-request-01'));
     $expiredEvent = end($courseTestEvents);
     $data = $repository->meta($expired['id'], Model::BOOKING_DATA_META);
+    update_post_meta($expired['id'], Model::BOOKING_DATA_META, []);
+    courseTestAssert(is_wp_error($service->courseAvailability($course)), 'Missing verification data cannot count as an expired hold.');
     $data['expires_at'] = time() - 1;
     update_post_meta($expired['id'], Model::BOOKING_DATA_META, $data);
     $heldBeforeExpiry = courseTestSuccess($service->availability($dateId))['held'];
+    courseTestAssert($heldBeforeExpiry === 17 && courseTestSuccess($service->courseAvailability($course))[0]['held'] === 17,
+        'Both reads must ignore cancelled and expired bookings even before cron runs.');
     courseTestAssert(is_wp_error($service->verify($expired['id'], $expiredEvent['tokens']['verify'])), 'Expired verification cannot reclaim a place.');
     // Exercise maintenance only on this fixture, never on unrelated local courses.
     courseTestSuccess((new ReflectionMethod(BookingService::class, 'forOccurrence'))->invoke($service, $dateId, 'expireBookings', []));

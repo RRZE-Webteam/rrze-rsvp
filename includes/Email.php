@@ -47,11 +47,12 @@ class Email
      * @param string $mailContext Which Mail should be sent: 'customerConfirmationRequired', 'customerConfirmed', 'adminConfirmationRequired', 'adminConfirmed', 'newBooking', 'bookingCancelled', 'bookingCheckedIn' or 'bookingCheckedOut'
      * @param string $recipient Who will get the email: 'admin' or 'customer'
      * @param integer $bookingId Booking Id
-     * @param string $status [optional] Booking status: 'booked', 'customer-confirmed', 'confirmed', 'cancelled', 'checked-in' or 'checked-out'
+     * @param string $status Newly persisted booking status. Omit for a notification without a status change.
      * @param string $cancelReason [optional] Reason for cancelling in customer mails: 'notconfirmed' or 'notcheckedin'
+     * @param bool $sendPrimary Whether to notify the regular recipient in addition to any configured calendar copy.
      * @return void
      */
-    public function doEmail(string $mailContext = '', string $recipient = 'admin', int $bookingId = 0, string $status = '', string $cancelReason = '')
+    public function doEmail(string $mailContext = '', string $recipient = 'admin', int $bookingId = 0, string $status = '', string $cancelReason = '', bool $sendPrimary = true)
     {
         // Course notifications are emitted by the course service after commit.
         if (Functions::isCourseBooking($bookingId)) {
@@ -67,6 +68,16 @@ class Email
         $to = $recipient == 'admin' ? $this->options->email_notification_email : $booking['guest_email'];
         $bookingMode = isset($roomMeta['rrze-rsvp-room-bookingmode']) ? $roomMeta['rrze-rsvp-room-bookingmode'][0] : '';
         $autoConfirmation = isset($roomMeta['rrze-rsvp-room-auto-confirmation']) ? Functions::getBoolValueFromAtt($roomMeta['rrze-rsvp-room-auto-confirmation'][0]) : false;
+        // Decide before the templates derive their own display status. Only the transition's
+        // first notification owns the calendar copy, never a follow-up such as newBooking.
+        $confirmation = $status === 'confirmed' && $recipient === 'customer'
+            && ($mailContext === 'adminConfirmed' || ($mailContext === 'customerConfirmed' && $autoConfirmation));
+        $cancellation = $status === 'cancelled' && $mailContext === 'bookingCancelled';
+        $sendCopy = ($confirmation || $cancellation) && $booking['status'] === $status
+            && is_email($sendToEmail) && in_array($bookingMode, ['reservation', 'consultation', 'no-check'], true);
+        if (!$sendPrimary && !$sendCopy) {
+            return;
+        }
         $adminConfirmationRequired = $autoConfirmation ? false : true; // Verwirrende Post-Meta-Bezeichnung vereinfacht
         $showConfirmationButton = false;
         $showCheckinButton = false;
@@ -379,36 +390,39 @@ class Email
             $data['show_check_btns'] = false;
         }
 
-        // ICS attachment
-        $attachment = '';
-        if ($status == 'confirmed' || $mailContext == 'newBooking' || $status == 'cancelled' || $mailContext == 'bookingCancelled') {
-            $icsFilename = sprintf('%s-%s.ics', sanitize_title($booking['room_name']), date('YmdHi', $booking['start']));
-            $icsContent = ICS::generate($booking, $icsFilename);
-            $attachment = $this->tempFile($icsFilename, $icsContent);
+        if ($sendPrimary) {
+            $attachment = '';
+            if ($status == 'confirmed' || $mailContext == 'newBooking' || $status == 'cancelled' || $mailContext == 'bookingCancelled') {
+                $icsFilename = sprintf('%s-%s.ics', sanitize_title($booking['room_name']), date('YmdHi', $booking['start']));
+                $icsContent = ICS::generate($booking, $icsFilename);
+                $attachment = $this->tempFile($icsFilename, $icsContent);
+            }
+
+            $message = RoomMessage::render($data);
+            $altMessage = $this->renderPlainMessage($data);
+            $this->send($to, $subject, $message, $altMessage, $attachment);
         }
 
-        $message = RoomMessage::render($data);
-        $altMessage = $this->renderPlainMessage($data);
-
-        $this->send($to, $subject, $message, $altMessage, $attachment);
-
         // Send ICS to separate address if requested
-        if (is_email($sendToEmail) && (in_array($status, ['confirmed', 'cancelled', ''])) && in_array($bookingMode, ['reservation', 'consultation', 'no-check'])) {
-            if ($status == 'confirmed'){
+        if ($sendCopy) {
+            if ($confirmation) {
                 $subject = __('New confirmed booking', 'rrze-rsvp');
                 $subject_en = 'New confirmed booking';
                 $text = __('There is a new confirmed booking for your room. Calendar file (.ics) attached.', 'rrze-rsvp');
-                $text_en = 'There is a new confirmed booking for your room. Calendar file (.ics) attached.';    
-            }elseif ($status == 'cancelled'){
+                $text_en = 'There is a new confirmed booking for your room. Calendar file (.ics) attached.';
+            } else {
                 $subject = __('Booking has been cancelled', 'rrze-rsvp');
                 $subject_en = 'Booking has been cancelled';
-                $text = __('A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.', 'rrze-rsvp');
-                $text_en = 'A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.';    
-            }else{
-                $subject = __('Booking has been cancelled', 'rrze-rsvp');
-                $subject_en = 'Booking has been cancelled';
-                $text = __('A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.', 'rrze-rsvp');
-                $text_en = 'A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.';    
+                if ($recipient === 'admin') {
+                    $text = __('A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.', 'rrze-rsvp');
+                    $text_en = 'A booking for your room has been cancelled by the customer. Calendar file (.ics) attached.';
+                } elseif ($cancelReason !== false) {
+                    $text = $subject;
+                    $text_en = $subject_en;
+                } else {
+                    $text = __('A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.', 'rrze-rsvp');
+                    $text_en = 'A booking for your room has been cancelled by the administrator. Calendar file (.ics) attached.';
+                }
             }
             $customerName = sprintf('%s: %s %s', __('Name', 'rrze-rsvp'), $booking['guest_firstname'], $booking['guest_lastname']);
             $customerEmail = sprintf('%s: %s', __('Email', 'rrze-rsvp'), $booking['guest_email']);
@@ -419,7 +433,7 @@ class Email
             $data['text_en'] = $text_en;
             $data['text_html'] = esc_html($text);
             $data['text_en_html'] = esc_html($text_en);
-            $data['mail_status'] = $status === 'confirmed' ? 'confirmed' : 'cancelled';
+            $data['mail_status'] = $status;
             $data['customer']['name'] = $customerName;
             $data['customer']['email'] = $customerEmail;
             $data['show_check_btns'] = false;
